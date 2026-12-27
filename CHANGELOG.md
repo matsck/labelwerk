@@ -4,6 +4,13 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
+## Unreleased
+
+- A cancel refused because the printer server isn't answering no longer
+  claims that nothing changed: the request can still reach the server once
+  it answers again. The queue then shows what the server did.
+- The automatic tests on GitHub keep their logs when they fail.
+
 ## 1.0.0 (2026-12-27): first public release
 
 ### Labelwerk

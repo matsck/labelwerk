@@ -217,7 +217,7 @@ log0 = open(os.path.join(SCEN, "supvan.log")).read()
 before, skips_before = log0.count("in one run"), log0.count("leaving out")
 status, body = req("POST", f"/api/queue/{p2}/cancel")
 check("info port unreachable: the cancel is refused with a reason (503)",
-      status == 503 and "try again" in (body or {}).get("error", ""), f"{status} {body}")
+      status == 503 and "try again" in (body or {}).get("error", "").lower(), f"{status} {body}")
 check("... and nothing changed", state(p2)["state"] in ("printing", "waiting"), state(p2)["state"])
 run_done((p1, p2, p3))
 log = open(os.path.join(SCEN, "supvan.log")).read()

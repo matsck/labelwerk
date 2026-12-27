@@ -61,10 +61,18 @@ jobs:
       - name: Queue, several printers, browser and attack tests
         run: tests/run_tests.sh queue multi ui attack
 
+      # The installer and unit tests run as root, so their log folders are
+      # root's; make them readable for the upload.
+      - name: Make the logs readable
+        if: failure()
+        run: sudo chmod -R a+rX /tmp/lw-tests.* /tmp/lw-multi.* 2>/dev/null || true
+
       - name: Keep the logs of a failed run
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
         with:
           name: test-logs
-          path: /tmp/lw-tests.*
+          path: |
+            /tmp/lw-tests.*
+            /tmp/lw-multi.*
           if-no-files-found: ignore

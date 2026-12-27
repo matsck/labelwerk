@@ -419,8 +419,11 @@ everything not yet handed over can still be reordered, cancelled or paused.
   Cancel-Job (the run stops at the next block, patch 8); a job that had
   already completed is marked printed.
 - **A cancel is refused rather than guessed.** When supvan-cups doesn't
-  answer, nothing changes and the cancel says so (503) — showing "Cancelled"
-  for a print that may still come out would print it twice on Retry. A print
+  answer, the entry stays as it is and the cancel says so (503) — showing
+  "Cancelled" for a print that may still come out would print it twice on
+  Retry. The request may still reach supvan-cups once it answers again (a
+  frozen process's system keeps it); the entry then follows what supvan-cups
+  did, printed or cancelled. A print
   whose run is being handed over right then shows "Cancelling…" and is
   cancelled the moment the hand-over is done.
 - **Pause**: what is printing finishes, nothing new starts.
@@ -947,7 +950,7 @@ Current behaviour, verified with the simulated printer where possible.
 | Lid opened / jam during a run | As above, and the retry starts with a blank label that pushes the half-printed one out | Same |
 | Cancel while printing | Run stops at the next block (STOP_PRINT); buffered labels may still come out | "Print cancelled" |
 | Cancel one print of a joined run | Its labels are left out; the run stops and continues in the same job after a blank label (patch 12) | The others keep printing; the cancelled one "Cancelled" — corrected after a few seconds to "Already printed when you cancelled" or "1 of its 2 labels had already printed" if they were out |
-| … while supvan-cups isn't answering | Nothing (the run continues untouched) | "Couldn't leave just this print out … try again in a moment" |
+| … while supvan-cups isn't answering | The entry stays as it is; the run continues, unless the request still reaches supvan-cups later | "Couldn't confirm leaving just this print out … try again in a moment" |
 | Wrong password 10× from one device | That device is blocked for 10 min; logged-in devices and keys keep working | "Too many failed attempts … try again in N min" |
 | Login switched on in the terminal | Browsers that got in without a password are signed out within seconds | Login screen |
 | Roll swapped | New tag read at the next poll | "Roll changed: … (roll …)" in the log; labels-left bar starts over |
@@ -989,7 +992,7 @@ First: `systemctl status supvan-printer-app labelwerk avahi-daemon`,
 | Queue entry "interrupted" | supvan-cups restarted mid-print | *Retry* in the Queue tab; check which labels came out first |
 | Queue doesn't move | Paused (orange badge), or it holds prints because the printer isn't ready ("Waiting for the printer: …") | Queue tab shows why; *Resume queue*; switch the printer on / fix what it says |
 | Printing starts only ~30 s after switching the printer on | supvan-cups checks the printer every 30 s | Expected; `IPP_PRINTER_APP_POLL_SECS=10` in `/etc/default/supvan-printer-app` checks more often (more Bluetooth traffic) |
-| Cancelling a print says "the printer server isn't answering … try again" | Labelwerk can't reach supvan-cups' info port (restarting, `SUPVAN_INFO_PORT=0`, older supvan-cups without patch 12) | Wait a moment and cancel again; nothing was changed. Still refused: `systemctl status supvan-printer-app`, check the patches |
+| Cancelling a print says "the printer server isn't answering … try again" | Labelwerk can't reach supvan-cups' info port (restarting, `SUPVAN_INFO_PORT=0`, older supvan-cups without patch 12) | Wait a moment and cancel again; the entry shows what happened meanwhile. Still refused: `systemctl status supvan-printer-app`, check the patches |
 | Login screen, password forgotten | — | `labelwerk-admin password` on the server (signs every browser out) |
 | "Access isn't set up yet" | `auth.json` missing (or deleted) | `labelwerk-admin setup` or run `install.sh` |
 | Home Assistant / a script gets 401 | Key revoked, mistyped, or sent without `Bearer ` | Settings → Access → new key; header `Authorization: Bearer lw_…` |

@@ -305,8 +305,13 @@ try:
     finally:
         os.kill(sup.pid, signal.SIGCONT)
     after = wait_for(f, ("done", "canceled", "failed"), 30)
-    check("cancel while the printer server doesn't answer: refused, nothing changed, prints once",
-          st == 503 and after["state"] == "done", f"{st} -> {after['state']}")
+    # Refused, and honest about it: the request may still reach the frozen
+    # server once it runs again (its system holds it), so the print ends up
+    # printed or cancelled - whichever the server did, never both.
+    msg = (d or {}).get("error", "")
+    check("cancel while the printer server doesn't answer: refused, says it may still go either way, "
+          "then shows what the server did",
+          st == 503 and "may still" in msg and after["state"] in ("done", "canceled"), f"{st} -> {after['state']}")
 finally:
     for p in (ls, sup):
         p.kill(); p.wait()

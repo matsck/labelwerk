@@ -527,9 +527,13 @@ class PrintQueue:
     def _cancel_own(self, item: dict, part: dict) -> bool:
         """Cancel the job that holds only this part. True if it turned out to
         have printed completely already. QueueError (503) when the printer
-        server doesn't answer: nothing is changed then."""
-        refuse = ("Couldn't cancel: the printer server isn't answering, so the print may still "
-                  "come out. Nothing was changed — try again in a moment.")
+        server doesn't answer: the entry is left as it is then. (The request
+        may still reach the server once it answers again - a frozen server's
+        system keeps it - so the message doesn't promise that nothing
+        happens; the queue follows the server's own state either way.)"""
+        refuse = ("Couldn't confirm the cancel: the printer server isn't answering. The print may "
+                  "still come out, or the cancel may still go through once the server answers — "
+                  "the queue will show which. Try again in a moment.")
         if part["state"] != "sent" or not part["ipp"]:
             return False
         uri = self._uri(part.get("printer"))
@@ -556,12 +560,13 @@ class PrintQueue:
         of the running job and continues it the way it does after an opened
         lid (patch 12) - the others keep printing in the same job.
 
-        If that can't be done (the printer server isn't answering), nothing
-        is changed and the cancel is refused: stopping the run and sending
+        If that can't be done (the printer server isn't answering), the
+        entry is left as it is and the cancel is refused: stopping the run and sending
         the rest again could print labels twice, because whether and how far
         the run got can't be known then."""
-        refuse = ("Couldn't leave just this print out: the printer server isn't answering. "
-                  "Nothing was changed — try again in a moment.")
+        refuse = ("Couldn't confirm leaving just this print out: the printer server isn't "
+                  "answering. It may still print, or still be left out once the server answers. "
+                  "Try again in a moment.")
         job, first, count = part["ipp"], part.get("offset"), part["labels"]
         try:
             job_state = ipp.get_job(self._uri(part.get("printer")), job)["state"]
