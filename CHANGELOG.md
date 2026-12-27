@@ -4,7 +4,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
-## Unreleased
+## 1.0.1 (2026-12-27)
 
 - A cancel refused because the printer server isn't answering no longer
   claims that nothing changed: the request can still reach the server once
