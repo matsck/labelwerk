@@ -41,6 +41,20 @@ async def run(b, name, vp, mobile):
     check(f"{name}: text and QR code added as two layers", await page.locator("#layers li").count() == 2)
     summary = await page.text_content("#pb-summary")
     check(f"{name}: numbers 7 to 9 make 3 labels", "3 labels" in summary, summary)
+    # Adding a QR code puts the cursor in its text box a moment later - but
+    # not if the user went on to another field before that (slow devices:
+    # their typing would land in the QR code; seen on GitHub's runners).
+    focus = "document.activeElement && (document.activeElement.id || document.activeElement.tagName)"
+    await page.evaluate("document.querySelector('[data-add=\"qr\"]').click(); document.querySelector('#n-to').focus()")
+    await page.wait_for_timeout(200)
+    raced = await page.evaluate(focus)
+    await page.click('[data-add="qr"]'); await page.wait_for_timeout(200)
+    normal = await page.evaluate(focus)
+    check(f"{name}: a new QR code doesn't take the cursor from a field the user moved to; otherwise it gets it",
+          raced == "n-to" and normal == "TEXTAREA", f"{raced} / {normal}")
+    for _ in range(2):      # take the two extra QR codes back
+        await page.click("#undo")
+    check(f"{name}: ... and undo takes them back", await page.locator("#layers li").count() == 2)
     await page.screenshot(path=SHOTS / f"{name}-1-design.png", full_page=mobile)
     if name == "desktop":
         before = api_labels()

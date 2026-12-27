@@ -4,6 +4,13 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
+## Unreleased
+
+- After adding a text or QR code, the cursor jumps into its text box a moment
+  later. On a slow device that could happen after you had already moved on
+  to another field, so what you typed there ended up in the label instead.
+  It now stays where you are.
+
 ## 1.0.1 (2026-12-27)
 
 - A cancel refused because the printer server isn't answering no longer

@@ -1212,7 +1212,14 @@ function addElement(type) {
   select(e.id);
   commit();
   render();
-  if (type === "text" || type === "qr") setTimeout(() => { const ta = $("#props-body textarea"); if (ta) { ta.focus(); ta.select(); } }, 30);
+  // Put the cursor in its text box, ready to type - unless, by the time this
+  // runs (late on a slow device), the user has gone on to type somewhere
+  // else: taking the focus then would send their typing into this element.
+  if (type === "text" || type === "qr") setTimeout(() => {
+    const ta = $("#props-body textarea"), now = document.activeElement;
+    if (!ta || (now && now !== document.body && now.matches("input, textarea, select, [contenteditable]"))) return;
+    ta.focus(); ta.select();
+  }, 30);
 }
 for (const b of $$("[data-add]")) b.addEventListener("click", () => addElement(b.dataset.add));
 
