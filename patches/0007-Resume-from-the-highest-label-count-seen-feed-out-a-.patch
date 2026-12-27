@@ -1,0 +1,379 @@
+From d9719fd8d2451ffa9d157ff20dfa4ae2f43c9462 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 11 Dec 2026 22:24:18 +0000
+Subject: [PATCH 07/20] Resume from the highest label count seen; feed out a
+ label spoiled by the lid
+
+Tested on a T50M Pro: opening the lid mid-run makes the printer reset its
+print_count to 0, so comparing the counter before and after the run found
+0 labels printed and the retry started over. Track the highest
+count-since-start seen in any status reply during the run (readings past
+the run's label count are ignored as resets) and use that.
+
+After an open lid or a jam the printer does not move on to the next label;
+the retry's first label was printed over the half-printed one. The retry
+now starts with a blank label of the same size that pushes the spoiled one
+out. Not after an empty roll (a new roll starts on a clean label).
+SUPVAN_RESUME_FEED=0 turns it off.
+---
+ crates/supvan-app/src/job.rs       | 108 +++++++++++++++++++++++++++--
+ crates/supvan-proto/src/printer.rs |  92 +++++++++++++++++++-----
+ 2 files changed, 179 insertions(+), 21 deletions(-)
+
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index e1cb440..17bffdc 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -51,6 +51,48 @@ static RESUME_ON: LazyLock<bool> = LazyLock::new(|| {
+     .unwrap_or(true)
+ });
+ 
++/// `SUPVAN_RESUME_FEED` (default on): when a run was broken off by an open lid
++/// or a jam, the printer doesn't move on to the next label — its next print
++/// lands on the half-printed one. The retry then starts with one blank label
++/// that pushes the spoiled one out. Not after an empty roll: a new roll starts
++/// on a clean label.
++static RESUME_FEED: LazyLock<bool> = LazyLock::new(|| {
++    crate::env::parsed("SUPVAN_RESUME_FEED", "0|1", |s| {
++        match s.to_ascii_lowercase().as_str() {
++            "1" | "true" | "yes" | "on" => Some(true),
++            "0" | "false" | "no" | "off" => Some(false),
++            _ => None,
++        }
++    })
++    .unwrap_or(true)
++});
++
++/// Jobs whose next attempt must start with a blank lead-in label.
++static FEED_NEXT: LazyLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
++    LazyLock::new(Default::default);
++
++fn feed_pending(job: u32) -> bool {
++    FEED_NEXT.lock().map(|s| s.contains(&job)).unwrap_or(false)
++}
++
++fn set_feed(job: u32, on: bool) {
++    if let Ok(mut s) = FEED_NEXT.lock() {
++        if on {
++            if s.len() >= PROGRESS_MAX_JOBS {
++                s.clear();
++            }
++            s.insert(job);
++        } else {
++            s.remove(&job);
++        }
++    }
++}
++
++/// Failures that leave the half-printed label under the head.
++fn leaves_spoiled_label(reasons: PrinterReason) -> bool {
++    reasons.intersects(PrinterReason::COVER_OPEN | PrinterReason::MEDIA_JAM)
++}
++
+ /// Labels already printed per IPP job id, across the framework's retries of
+ /// a held job. In memory only: a service restart forgets it (and the job then
+ /// restarts from its first label). Bounded so abandoned jobs can't grow it.
+@@ -84,6 +126,7 @@ fn forget_progress(job: u32) {
+     if let Ok(mut m) = PROGRESS.lock() {
+         m.remove(&job);
+     }
++    set_feed(job, false);
+ }
+ 
+ /// A finished page waiting for the job's single printer run.
+@@ -205,6 +248,8 @@ pub struct KsJob {
+     job_id: Option<u32>,
+     /// Labels a previous attempt of this job already printed — skipped.
+     skip: usize,
++    /// This attempt starts with a blank label (`SUPVAN_RESUME_FEED`).
++    lead_blank: bool,
+     /// Labels of this job handled so far in this attempt (printed, skipped,
+     /// or sent in an earlier chunk), in job order.
+     labels_seen: usize,
+@@ -255,6 +300,7 @@ impl KsJob {
+             bands: None,
+             job_id: None,
+             skip: 0,
++            lead_blank: false,
+             labels_seen: 0,
+         }
+     }
+@@ -309,12 +355,18 @@ impl KsJob {
+     pub(crate) fn set_job(&mut self, job_id: u32) {
+         self.job_id = Some(job_id);
+         self.skip = if *RESUME_ON { progress_of(job_id) } else { 0 };
++        self.lead_blank = *RESUME_ON && *RESUME_FEED && *CONTINUOUS && feed_pending(job_id);
+         if self.skip > 0 {
+             log::info!(
+                 "job {job_id}: resuming — {} label(s) already printed, skipping them",
+                 self.skip
+             );
+         }
++        if self.lead_blank {
++            log::info!(
++                "job {job_id}: the last attempt stopped mid-label — starting with a blank label"
++            );
++        }
+     }
+ 
+     /// The job printed completely: drop its resume state.
+@@ -491,7 +543,7 @@ impl KsJob {
+         if skip_here > 0 {
+             log::info!("KsJob::flush: skipping {skip_here} label(s) an earlier attempt printed");
+         }
+-        let labels: Vec<&[page::PrintBuffer]> = plan[skip_here..]
++        let mut labels: Vec<&[page::PrintBuffer]> = plan[skip_here..]
+             .iter()
+             .map(|&(qi, ends)| if ends { &last[..] } else { &mid[qi][..] })
+             .collect();
+@@ -500,20 +552,54 @@ impl KsJob {
+             self.note_progress(self.labels_seen);
+             return Ok(());
+         }
++        // A blank label of the same size first, to push out the label the
++        // last attempt left half printed under the head.
++        let blank_buffers;
++        let with_blank = std::mem::take(&mut self.lead_blank);
++        if with_blank {
++            let like = &queued[plan[skip_here].0].canvas;
++            let blank = Canvas {
++                data: vec![0u8; like.data.len()],
++                cols: like.cols,
++                bpl: like.bpl,
++            };
++            blank_buffers = label_buffers(&blank, self.density, None, false)?;
++            labels.insert(0, &blank_buffers[..]);
++        }
+         log::info!(
+-            "KsJob::flush: {} label(s) from {} page(s) in one run",
+-            labels.len(),
+-            queued.len()
++            "KsJob::flush: {} label(s) from {} page(s) in one run{}",
++            labels.len() - usize::from(with_blank),
++            queued.len(),
++            if with_blank {
++                ", after a blank lead-in label"
++            } else {
++                ""
++            }
+         );
+         let (outcome, printed) = Self::print_run(dev, &labels).await;
++        // The blank label isn't one of the job's labels.
++        let blank_out = with_blank && printed > 0;
++        let printed = printed.saturating_sub(usize::from(with_blank));
+         let outcome = match outcome {
+             Ok(()) => {
+                 self.note_progress(self.labels_seen);
++                if let Some(id) = self.job_id {
++                    set_feed(id, false);
++                }
+                 Ok(())
+             }
+             Err(mut f) => {
+                 let done = base + skip_here + printed;
+                 self.note_progress(done);
++                if let Some(id) = self.job_id {
++                    // Feed next time if this stop spoiled a label, or if the
++                    // blank owed from before didn't get out.
++                    let owed = with_blank && !blank_out;
++                    set_feed(
++                        id,
++                        *RESUME_ON && (owed || leaves_spoiled_label(f.printer_reasons)),
++                    );
++                }
+                 f.message = format!("{} — {done} label(s) of this job printed so far", f.message);
+                 Err(f)
+             }
+@@ -724,6 +810,20 @@ mod tests {
+         assert!(PROGRESS.lock().unwrap().len() <= PROGRESS_MAX_JOBS);
+     }
+ 
++    #[test]
++    fn only_a_lid_or_jam_owes_a_blank_label() {
++        assert!(leaves_spoiled_label(PrinterReason::COVER_OPEN));
++        assert!(leaves_spoiled_label(
++            PrinterReason::MEDIA_JAM | PrinterReason::OTHER
++        ));
++        assert!(!leaves_spoiled_label(PrinterReason::MEDIA_EMPTY));
++        assert!(!leaves_spoiled_label(PrinterReason::OFFLINE));
++        set_feed(4_100_001, true);
++        assert!(feed_pending(4_100_001));
++        forget_progress(4_100_001);
++        assert!(!feed_pending(4_100_001), "a finished job owes nothing");
++    }
++
+     #[test]
+     fn an_overheated_head_holds_the_job_instead_of_aborting() {
+         let s = PrinterStatus {
+diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
+index ce525c1..4588081 100644
+--- a/crates/supvan-proto/src/printer.rs
++++ b/crates/supvan-proto/src/printer.rs
+@@ -49,9 +49,16 @@ fn ble_target(target: &str) -> Option<&str> {
+ pub struct Printer {
+     transport: Box<dyn Transport>,
+     /// Last `print_count` the printer reported (`u32::MAX` = none yet). The
+-    /// firmware counts printed labels; a run compares it with the value at
+-    /// its start to tell how far it got when it breaks off.
++    /// firmware counts printed labels.
+     last_count: std::sync::atomic::AtomicU32,
++    /// `print_count` when the current run started printing (`u32::MAX` = no
++    /// run), the run's label count, and the highest count-since-start seen
++    /// during it. The peak is what tells how far a broken-off run got: the
++    /// T50M Pro resets its counter to 0 when the lid opens, so the value
++    /// after the failure says nothing.
++    run_start: std::sync::atomic::AtomicU32,
++    run_total: std::sync::atomic::AtomicU32,
++    run_peak: std::sync::atomic::AtomicU32,
+ }
+ 
+ /// How a run ended: the result, plus how many labels are known to be done.
+@@ -75,6 +82,9 @@ impl Printer {
+         Self {
+             transport,
+             last_count: std::sync::atomic::AtomicU32::new(u32::MAX),
++            run_start: std::sync::atomic::AtomicU32::new(u32::MAX),
++            run_total: std::sync::atomic::AtomicU32::new(0),
++            run_peak: std::sync::atomic::AtomicU32::new(0),
+         }
+     }
+ 
+@@ -144,10 +154,17 @@ impl Printer {
+         let resp = self.transport.send_cmd(CMD_INQUIRY_STA, 0).await?;
+         let status = resp.and_then(|r| self.transport.parse_status_response(&r));
+         if let Some(s) = &status {
+-            self.last_count.store(
+-                u32::from(s.print_count),
+-                std::sync::atomic::Ordering::Relaxed,
+-            );
++            use std::sync::atomic::Ordering::Relaxed;
++            self.last_count.store(u32::from(s.print_count), Relaxed);
++            let start = self.run_start.load(Relaxed);
++            if start != u32::MAX {
++                // Labels done since the run started. A reading further than
++                // the run's labels is a reset or garbage, not progress.
++                let done = u32::from(s.print_count.wrapping_sub(start as u16));
++                if done <= self.run_total.load(Relaxed) {
++                    self.run_peak.fetch_max(done, Relaxed);
++                }
++            }
+         }
+         Ok(status)
+     }
+@@ -430,25 +447,31 @@ impl Printer {
+         let pages: Vec<&CompressedPage> = order.iter().map(|&i| &unique[i]).collect();
+         let mut start = None;
+         let mut sent = 0usize;
++        {
++            use std::sync::atomic::Ordering::Relaxed;
++            self.run_start.store(u32::MAX, Relaxed);
++            self.run_peak.store(0, Relaxed);
++            self.run_total.store(pages.len() as u32, Relaxed);
++        }
+         let result = self.print_compressed(&pages, &mut start, &mut sent).await;
+         if result.is_ok() {
++            self.run_start
++                .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+             return RunReport {
+                 result,
+                 printed: pages.len(),
+             };
+         }
+-        // Refresh the counter once more; the run may have died mid-poll.
++        // Read the counter once more (the run may have died mid-poll), then
++        // take the highest progress seen. Never more than was fully sent.
+         let _ = self.query_status().await;
+-        let printed = match (start, self.seen_count()) {
+-            // A counter that moved further than the labels we sent isn't
+-            // counting labels: don't trust it (reprinting beats skipping).
+-            (Some(a), Some(b)) if usize::from(b.wrapping_sub(a)) <= sent => {
+-                usize::from(b.wrapping_sub(a))
+-            }
+-            _ => 0,
+-        };
++        self.run_start
++            .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
++        let peak = self.run_peak.load(std::sync::atomic::Ordering::Relaxed) as usize;
++        let printed = if start.is_some() { peak.min(sent) } else { 0 };
+         log::info!(
+-            "run interrupted: {printed} of {} label(s) printed (counter {start:?} -> {:?}, {sent} fully sent)",
++            "run interrupted: {printed} of {} label(s) printed (counter started at {start:?}, \
++             highest progress {peak}, now {:?}; {sent} fully sent)",
+             pages.len(),
+             self.seen_count()
+         );
+@@ -509,6 +532,10 @@ impl Printer {
+         })
+         .await?;
+         *start_count = self.seen_count();
++        if let Some(c) = *start_count {
++            self.run_start
++                .store(u32::from(c), std::sync::atomic::Ordering::Relaxed);
++        }
+ 
+         for (label, page) in pages.iter().enumerate() {
+             if pages.len() > 1 {
+@@ -724,6 +751,10 @@ mod tests {
+             /// Status polls (after START_PRINT) that report a hot head.
+             hot_polls: usize,
+             base_count: u16,
++            /// Like the T50M Pro: the counter drops to 0 when a run is broken off.
++            resets_on_stop: bool,
++            /// Status polls answered since the job was broken off.
++            polls_since_stop: usize,
+         }
+ 
+         impl Counting {
+@@ -756,6 +787,9 @@ mod tests {
+                     }
+                     CMD_STOP_PRINT => s.printing = false,
+                     CMD_INQUIRY_STA => {
++                        if s.label_end {
++                            s.polls_since_stop += 1;
++                        }
+                         if s.printing && s.hot_polls > 0 {
+                             s.hot_polls -= 1; // the head pauses while hot
+                         } else if s.buf_full {
+@@ -798,7 +832,12 @@ mod tests {
+                     label_end: s.label_end,
+                     head_temp_high: s.printing && s.hot_polls > 0,
+                     // A cumulative counter that doesn't start at 0.
+-                    print_count: s.base_count.wrapping_add(s.printed() as u16),
++                    // The reset shows from the poll after the one reporting the stop.
++                    print_count: if s.resets_on_stop && s.polls_since_stop > 1 {
++                        0
++                    } else {
++                        s.base_count.wrapping_add(s.printed() as u16)
++                    },
+                     ..Default::default()
+                 })
+             }
+@@ -854,6 +893,25 @@ mod tests {
+             );
+         }
+ 
++        #[tokio::test]
++        async fn a_counter_reset_by_the_interruption_still_counts() {
++            let labels = four_labels();
++            let refs: Vec<&[[u8; PRINT_BUF_SIZE]]> = labels.iter().map(|l| &l[..]).collect();
++            for base in [0u16, 65530] {
++                let (printer, _) = counting_printer(&labels, |c| {
++                    c.roll_ends_after = Some(2);
++                    c.resets_on_stop = true;
++                    c.base_count = base;
++                });
++                let report = printer.print_run_tracked(&refs).await;
++                assert!(report.result.is_err());
++                assert_eq!(
++                    report.printed, 2,
++                    "peak progress, not the reset value (base {base})"
++                );
++            }
++        }
++
+         #[tokio::test]
+         async fn a_complete_run_reports_every_label() {
+             let labels = four_labels();
+-- 
+2.43.0
+

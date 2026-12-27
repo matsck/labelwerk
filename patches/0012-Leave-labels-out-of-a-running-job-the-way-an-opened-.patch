@@ -1,0 +1,529 @@
+From 6154c4b003db6d8ffe646e02e7ee7335760ccf45 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Sun, 20 Dec 2026 10:46:24 +0000
+Subject: [PATCH 12/20] Leave labels out of a running job the way an opened lid
+ interrupts it
+
+A client that joins several prints into one job (Labelwerk) needs to
+cancel one of them without losing the others. POST
+http://127.0.0.1:$SUPVAN_INFO_PORT/job/skip?id=N&from=A&count=C records
+labels A..A+C (job order) as left out of job N. If the job is printing,
+its run is interrupted at the next block and KsJob::flush continues the
+same job through the path that is proven for an opened lid: progress from
+the highest label count seen (patch 7), the labels that came out skipped,
+a blank lead-in label pushing out the half-printed one - just without the
+left-out labels. A job that isn't running (held) skips them when it is
+retried; the non-continuous path skips them too.
+
+print_run_cancellable now takes a stop check instead of a cancel flag, so
+cancel and interrupt share it. Answers {ok, printed, running}.
+---
+ crates/supvan-app/src/info.rs      |  36 +++-
+ crates/supvan-app/src/job.rs       | 284 ++++++++++++++++++++++-------
+ crates/supvan-proto/src/printer.rs |  17 +-
+ 3 files changed, 260 insertions(+), 77 deletions(-)
+
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index e650f1c..48702b0 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -238,14 +238,34 @@ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+ /// `GET /status.json` (or `/`) → the printer details; `GET
+ /// /log.json[?after=N]` → log lines after `N` ([`crate::logbuf`]); `GET
+ /// /job.json?id=N` → labels of IPP job `N` known to have printed (`null` when
+-/// supvan-cups no longer tracks it); anything else → `None`.
++/// supvan-cups no longer tracks it); `POST /job/skip?id=N&from=A&count=C` →
++/// leave labels `A..A+C` (job order) out of job `N`, interrupting its run if
++/// it is printing; anything else → `None`.
+ fn route(request_line: &str) -> Option<String> {
+     let mut parts = request_line.split_whitespace();
+     let (method, target) = (parts.next()?, parts.next()?);
++    let (path, query) = target.split_once('?').unwrap_or((target, ""));
++    let param = |name: &str| {
++        query
++            .split('&')
++            .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
++            .and_then(|v| v.parse::<usize>().ok())
++    };
++    if method == "POST" && path == "/job/skip" {
++        // Leave labels out of a job (crate::job::skip_labels).
++        let id = u32::try_from(param("id")?).ok()?;
++        let (from, count) = (param("from")?, param("count")?);
++        return Some(match crate::job::skip_labels(id, from, count) {
++            Ok((done, running)) => serde_json::json!({
++                "id": id, "ok": true, "printed": done, "running": running
++            })
++            .to_string(),
++            Err(why) => serde_json::json!({ "id": id, "ok": false, "error": why }).to_string(),
++        });
++    }
+     if method != "GET" {
+         return None;
+     }
+-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+     match path {
+         "/" | "/status.json" => Some(to_json()),
+         "/job.json" => {
+@@ -329,5 +349,17 @@ mod tests {
+         assert!(route("GET /job.json?id=7 HTTP/1.1").is_some());
+         assert!(route("GET /job.json HTTP/1.1").is_none());
+         assert!(route("GET /job.json?id=x HTTP/1.1").is_none());
++        let ok = route("POST /job/skip?id=4200&from=2&count=3 HTTP/1.1").unwrap();
++        assert!(ok.contains("\"ok\":true"), "{ok}");
++        assert!(crate::job::tests_is_excluded(4200, 2) && crate::job::tests_is_excluded(4200, 4));
++        assert!(!crate::job::tests_is_excluded(4200, 5));
++        assert!(
++            route("POST /job/skip?id=4200&from=2&count=0 HTTP/1.1")
++                .unwrap()
++                .contains("\"ok\":false")
++        );
++        assert!(route("POST /job/skip?id=4200&from=2 HTTP/1.1").is_none());
++        assert!(route("GET /job/skip?id=1&from=0&count=1 HTTP/1.1").is_none());
++        assert!(route("POST /status.json HTTP/1.1").is_none());
+     }
+ }
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 425276e..cbe5975 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -122,6 +122,74 @@ fn record_progress(job: u32, labels_done: usize) {
+     }
+ }
+ 
++/// Labels a client asked to leave out of a job: `(first, count)` ranges of
++/// label positions in job order (Labelwerk: the labels of a print that was
++/// cancelled out of a joined run). Bounded like PROGRESS.
++type Ranges = std::collections::HashMap<u32, Vec<(usize, usize)>>;
++static EXCLUDED: LazyLock<std::sync::Mutex<Ranges>> = LazyLock::new(Default::default);
++const MAX_EXCLUDED_RANGES: usize = 64;
++
++/// Interrupt flags of jobs that are being printed right now. Setting one
++/// stops the run at the next block — exactly as an opened lid would — and
++/// the job continues from where it stopped, without the excluded labels.
++static RUNNING: LazyLock<
++    std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
++> = LazyLock::new(Default::default);
++
++fn is_excluded(job: Option<u32>, label: usize) -> bool {
++    let Some(job) = job else { return false };
++    EXCLUDED
++        .lock()
++        .map(|m| {
++            m.get(&job)
++                .is_some_and(|r| r.iter().any(|&(a, n)| label >= a && label < a + n))
++        })
++        .unwrap_or(false)
++}
++
++/// Leave labels `from..from+count` (job order) out of IPP job `job`. If the
++/// job is printing, its run is interrupted and continues without them —
++/// through the same path as an interruption by the lid: progress from the
++/// highest counter value, the finished labels skipped, a blank label pushing
++/// out the half-printed one. Returns (labels known done so far, running).
++pub(crate) fn skip_labels(
++    job: u32,
++    from: usize,
++    count: usize,
++) -> Result<(usize, bool), &'static str> {
++    if count == 0 || count > 100_000 || from > 10_000_000 {
++        return Err("bad range");
++    }
++    {
++        let mut m = EXCLUDED.lock().map_err(|_| "busy")?;
++        if m.len() >= PROGRESS_MAX_JOBS && !m.contains_key(&job) {
++            m.clear();
++        }
++        let ranges = m.entry(job).or_default();
++        if ranges.len() >= MAX_EXCLUDED_RANGES {
++            return Err("too many ranges for this job");
++        }
++        ranges.push((from, count));
++    }
++    let running = RUNNING
++        .lock()
++        .ok()
++        .and_then(|m| m.get(&job).cloned())
++        .map(|flag| flag.store(true, std::sync::atomic::Ordering::Release))
++        .is_some();
++    log::info!(
++        "job {job}: leaving out labels {}..{}{}",
++        from + 1,
++        from + count,
++        if running {
++            " — interrupting the run"
++        } else {
++            ""
++        }
++    );
++    Ok((job_progress(job).unwrap_or(0), running))
++}
++
+ /// Labels of an IPP job known to have printed, while supvan-cups still
+ /// tracks it (an interrupted or canceled job; a completed one is forgotten).
+ /// Served at `/job.json` so a client can tell how far a canceled run got.
+@@ -133,6 +201,9 @@ fn forget_progress(job: u32) {
+     if let Ok(mut m) = PROGRESS.lock() {
+         m.remove(&job);
+     }
++    if let Ok(mut m) = EXCLUDED.lock() {
++        m.remove(&job);
++    }
+     set_feed(job, false);
+ }
+ 
+@@ -259,6 +330,8 @@ pub struct KsJob {
+     lead_blank: bool,
+     /// Set when the IPP job is canceled: stops the run at the next block.
+     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
++    /// Set by [`skip_labels`]: stop the run and continue without them.
++    interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+     /// Labels of this job handled so far in this attempt (printed, skipped,
+     /// or sent in an earlier chunk), in job order.
+     labels_seen: usize,
+@@ -311,6 +384,7 @@ impl KsJob {
+             skip: 0,
+             lead_blank: false,
+             cancel: None,
++            interrupt: Default::default(),
+             labels_seen: 0,
+         }
+     }
+@@ -369,6 +443,9 @@ impl KsJob {
+     ) {
+         self.job_id = Some(job_id);
+         self.cancel = Some(cancel);
++        if let Ok(mut m) = RUNNING.lock() {
++            m.insert(job_id, self.interrupt.clone());
++        }
+         self.skip = if *RESUME_ON { progress_of(job_id) } else { 0 };
+         self.lead_blank = *RESUME_ON && *RESUME_FEED && *CONTINUOUS && feed_pending(job_id);
+         if self.skip > 0 {
+@@ -416,6 +493,10 @@ impl KsJob {
+             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+     }
+ 
++    fn is_interrupted(&self) -> bool {
++        self.interrupt.load(std::sync::atomic::Ordering::Acquire)
++    }
++
+     /// Print labels back to back in one printer run, or simulate it on the
+     /// mock. Also returns how many labels are known to have printed (all of
+     /// them on success; what the printer's counter says on failure).
+@@ -424,7 +505,7 @@ impl KsJob {
+         dev: &KsDevice,
+         labels: &[&[page::PrintBuffer]],
+     ) -> (Result<(), JobFailure>, usize) {
+-        if self.is_canceled() {
++        if self.is_canceled() || self.is_interrupted() {
+             return (Err(JobFailure::other("canceled")), 0);
+         }
+         let Some(printer) = dev.printer().await else {
+@@ -434,7 +515,7 @@ impl KsJob {
+             let started = Instant::now();
+             let delay = mock::controller().delay();
+             while started.elapsed() < delay {
+-                if self.is_canceled() {
++                if self.is_canceled() || self.is_interrupted() {
+                     // As if the labels came out evenly over the run.
+                     let done = (labels.len() as f64 * started.elapsed().as_secs_f64()
+                         / delay.as_secs_f64().max(0.001)) as usize;
+@@ -461,9 +542,15 @@ impl KsJob {
+             mock::controller().printed(labels.len());
+             return (Ok(()), labels.len());
+         };
+-        let report = printer
+-            .print_run_cancellable(labels, self.cancel.as_deref())
+-            .await;
++        let cancel = self.cancel.clone();
++        let interrupt = self.interrupt.clone();
++        let stop = move || {
++            interrupt.load(std::sync::atomic::Ordering::Acquire)
++                || cancel
++                    .as_ref()
++                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
++        };
++        let report = printer.print_run_cancellable(labels, Some(&stop)).await;
+         let result = match report.result {
+             Ok(()) => Ok(()),
+             Err(ProtoError::InvalidResponse(msg)) => {
+@@ -528,8 +615,11 @@ impl KsJob {
+         for copy in 1..=copies {
+             let index = self.labels_seen;
+             self.labels_seen += 1;
+-            if index < self.skip {
+-                log::info!("print_page: label {} already printed — skipped", index + 1);
++            if index < self.skip || is_excluded(self.job_id, index) {
++                log::info!(
++                    "print_page: label {} already printed or left out — skipped",
++                    index + 1
++                );
+                 continue;
+             }
+             if copies > 1 {
+@@ -580,75 +670,117 @@ impl KsJob {
+             .iter()
+             .map(|q| label_buffers(&q.canvas, self.density, q.bands.as_deref(), false))
+             .collect::<Result<_, _>>()?;
+-        let last_q = queued.len() - 1;
+-        let lq = &queued[last_q];
+-        let last = label_buffers(&lq.canvas, self.density, lq.bands.as_deref(), true)?;
+         let copies: Vec<u32> = queued.iter().map(|q| q.copies).collect();
+         let plan = run_plan(&copies);
+         let base = self.labels_seen;
+-        let skip_here = self.skip.saturating_sub(base).min(plan.len());
+-        if skip_here > 0 {
+-            log::info!("KsJob::flush: skipping {skip_here} label(s) an earlier attempt printed");
+-        }
+-        let mut labels: Vec<&[page::PrintBuffer]> = plan[skip_here..]
+-            .iter()
+-            .map(|&(qi, ends)| if ends { &last[..] } else { &mid[qi][..] })
+-            .collect();
+         self.labels_seen = base + plan.len();
+-        if labels.is_empty() {
+-            self.note_progress(self.labels_seen);
+-            return Ok(());
+-        }
+-        // A blank label of the same size first, to push out the label the
+-        // last attempt left half printed under the head.
+-        let blank_buffers;
+-        let with_blank = std::mem::take(&mut self.lead_blank);
+-        if with_blank {
+-            let like = &queued[plan[skip_here].0].canvas;
+-            let blank = Canvas {
+-                data: vec![0u8; like.data.len()],
+-                cols: like.cols,
+-                bpl: like.bpl,
+-            };
+-            blank_buffers = label_buffers(&blank, self.density, None, false)?;
+-            labels.insert(0, &blank_buffers[..]);
++        // First label of this flush not known to be done (job positions are
++        // base + plan index).
++        let mut start = self.skip.saturating_sub(base).min(plan.len());
++        if start > 0 {
++            log::info!("KsJob::flush: skipping {start} label(s) an earlier attempt printed");
+         }
+-        log::info!(
+-            "KsJob::flush: {} label(s) from {} page(s) in one run{}",
+-            labels.len() - usize::from(with_blank),
+-            queued.len(),
++        let mut runs = 0usize;
++        let outcome = loop {
++            // What's left: not done, not left out by a client.
++            let todo: Vec<usize> = (start..plan.len())
++                .filter(|&i| !is_excluded(self.job_id, base + i))
++                .collect();
++            if todo.is_empty() {
++                self.note_progress(self.labels_seen);
++                break Ok(());
++            }
++            // Only the run's last label may end it; when the plan's last
++            // label is left out, another one has to carry the end mark.
++            let last_qi = plan[*todo.last().unwrap()].0;
++            let q = &queued[last_qi];
++            let ending = label_buffers(&q.canvas, self.density, q.bands.as_deref(), true)?;
++            let mut labels: Vec<&[page::PrintBuffer]> = todo
++                .iter()
++                .enumerate()
++                .map(|(n, &i)| {
++                    if n + 1 == todo.len() {
++                        &ending[..]
++                    } else {
++                        &mid[plan[i].0][..]
++                    }
++                })
++                .collect();
++            // A blank label of the same size first, to push out the label the
++            // last attempt left half printed under the head.
++            let blank_buffers;
++            let with_blank = std::mem::take(&mut self.lead_blank);
+             if with_blank {
+-                ", after a blank lead-in label"
+-            } else {
+-                ""
++                let like = &queued[plan[todo[0]].0].canvas;
++                let blank = Canvas {
++                    data: vec![0u8; like.data.len()],
++                    cols: like.cols,
++                    bpl: like.bpl,
++                };
++                blank_buffers = label_buffers(&blank, self.density, None, false)?;
++                labels.insert(0, &blank_buffers[..]);
+             }
+-        );
+-        let (outcome, printed) = self.print_run(dev, &labels).await;
+-        // The blank label isn't one of the job's labels.
+-        let blank_out = with_blank && printed > 0;
+-        let printed = printed.saturating_sub(usize::from(with_blank));
+-        let outcome = match outcome {
+-            Ok(()) => {
+-                self.note_progress(self.labels_seen);
+-                if let Some(id) = self.job_id {
+-                    set_feed(id, false);
++            log::info!(
++                "KsJob::flush: {} label(s) from {} page(s) in one run{}",
++                todo.len(),
++                queued.len(),
++                if with_blank {
++                    ", after a blank lead-in label"
++                } else {
++                    ""
+                 }
+-                Ok(())
+-            }
+-            Err(mut f) => {
+-                let done = base + skip_here + printed;
+-                self.note_progress(done);
+-                if let Some(id) = self.job_id {
+-                    // Feed next time if this stop spoiled a label, or if the
+-                    // blank owed from before didn't get out.
+-                    let owed = with_blank && !blank_out;
+-                    set_feed(
+-                        id,
+-                        *RESUME_ON && (owed || leaves_spoiled_label(f.printer_reasons)),
++            );
++            runs += 1;
++            let (result, printed) = self.print_run(dev, &labels).await;
++            // The blank label isn't one of the job's labels.
++            let blank_out = with_blank && printed > 0;
++            let printed = printed.saturating_sub(usize::from(with_blank));
++            // Where the job stands: the first label of `todo` that didn't
++            // come out (labels come out in order).
++            let reached = todo.get(printed).copied().unwrap_or(plan.len());
++            match result {
++                Ok(()) => {
++                    self.note_progress(self.labels_seen);
++                    if let Some(id) = self.job_id {
++                        set_feed(id, false);
++                    }
++                    break Ok(());
++                }
++                Err(_) if self.is_interrupted() && !self.is_canceled() && runs < 64 => {
++                    // Labels were left out while printing: the run stopped
++                    // like it does for an opened lid. Continue the same way —
++                    // finished labels skipped, a blank label pushing out the
++                    // half-printed one — without the left-out labels.
++                    self.interrupt
++                        .store(false, std::sync::atomic::Ordering::Release);
++                    self.note_progress(base + reached);
++                    self.lead_blank = *RESUME_FEED || (with_blank && !blank_out);
++                    log::info!(
++                        "KsJob::flush: run stopped to leave labels out — {} label(s) were out, \
++                         continuing from label {}",
++                        printed,
++                        base + reached + 1
+                     );
++                    start = reached;
++                    // Let the printer settle after STOP_PRINT before starting again.
++                    tokio::time::sleep(Duration::from_millis(800)).await;
++                }
++                Err(mut f) => {
++                    let done = base + reached;
++                    self.note_progress(done);
++                    if let Some(id) = self.job_id {
++                        // Feed next time if this stop spoiled a label, or if the
++                        // blank owed from before didn't get out.
++                        let owed = with_blank && !blank_out;
++                        set_feed(
++                            id,
++                            *RESUME_ON && (owed || leaves_spoiled_label(f.printer_reasons)),
++                        );
++                    }
++                    f.message =
++                        format!("{} — {done} label(s) of this job printed so far", f.message);
++                    break Err(f);
+                 }
+-                f.message = format!("{} — {done} label(s) of this job printed so far", f.message);
+-                Err(f)
+             }
+         };
+         let elapsed_ms = started.elapsed().as_millis();
+@@ -663,7 +795,7 @@ impl KsJob {
+                 copies: q.copies,
+                 mock: dev.is_mock(),
+                 simulated_outcome: match &outcome {
+-                    Ok(()) => format!("completed (run of {})", labels.len()),
++                    Ok(()) => format!("completed ({} run(s))", runs),
+                     Err(f) => format!("aborted: {}", f.message),
+                 },
+                 elapsed_ms,
+@@ -673,6 +805,24 @@ impl KsJob {
+     }
+ }
+ 
++#[cfg(test)]
++pub(crate) fn tests_is_excluded(job: u32, label: usize) -> bool {
++    is_excluded(Some(job), label)
++}
++
++impl Drop for KsJob {
++    /// The job is no longer printing: skip requests now only record labels
++    /// to leave out of a retry. (A retry registers its own flag first.)
++    fn drop(&mut self) {
++        if let (Some(id), Ok(mut m)) = (self.job_id, RUNNING.lock())
++            && m.get(&id)
++                .is_some_and(|f| std::sync::Arc::ptr_eq(f, &self.interrupt))
++        {
++            m.remove(&id);
++        }
++    }
++}
++
+ /// The order labels go out in one run: every copy of page 0, then page 1, …
+ /// (the queue already holds the pages in order; copies of one page are
+ /// consecutive, as `print_page` loops them). Each entry is
+diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
+index 30434e2..24c6ac6 100644
+--- a/crates/supvan-proto/src/printer.rs
++++ b/crates/supvan-proto/src/printer.rs
+@@ -422,12 +422,13 @@ impl Printer {
+     }
+ 
+     /// [`print_run_tracked`](Self::print_run_tracked) that stops — tells the
+-    /// printer STOP_PRINT and returns [`Error::Canceled`] — as soon as
+-    /// `cancel` is set (checked before every block and while waiting).
++    /// printer STOP_PRINT and returns [`Error::Canceled`] — as soon as `stop`
++    /// returns true (checked before every block and while waiting): the job
++    /// was canceled, or the caller wants the run interrupted.
+     pub async fn print_run_cancellable(
+         &self,
+         labels: &[&[[u8; PRINT_BUF_SIZE]]],
+-        cancel: Option<&std::sync::atomic::AtomicBool>,
++        stop: Option<&(dyn Fn() -> bool + Sync)>,
+     ) -> RunReport {
+         let packing = self.transport.flow().packing();
+         // Copies of a label share their buffers: compress each distinct label
+@@ -465,7 +466,7 @@ impl Printer {
+             self.run_total.store(pages.len() as u32, Relaxed);
+         }
+         let result = self
+-            .print_compressed(&pages, &mut start, &mut sent, cancel)
++            .print_compressed(&pages, &mut start, &mut sent, stop)
+             .await;
+         if result.is_ok() {
+             self.run_start
+@@ -527,9 +528,9 @@ impl Printer {
+         pages: &[&CompressedPage],
+         start_count: &mut Option<u16>,
+         labels_sent: &mut usize,
+-        cancel: Option<&std::sync::atomic::AtomicBool>,
++        stop: Option<&(dyn Fn() -> bool + Sync)>,
+     ) -> Result<()> {
+-        let canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
++        let canceled = || stop.is_some_and(|f| f());
+         if pages.is_empty() {
+             return Ok(());
+         }
+@@ -945,8 +946,8 @@ mod tests {
+             let labels = four_labels();
+             let refs: Vec<&[[u8; PRINT_BUF_SIZE]]> = labels.iter().map(|l| &l[..]).collect();
+             let (printer, state) = counting_printer(&labels, |_| {});
+-            let flag = std::sync::atomic::AtomicBool::new(true);
+-            let report = printer.print_run_cancellable(&refs, Some(&flag)).await;
++            let stop = || true;
++            let report = printer.print_run_cancellable(&refs, Some(&stop)).await;
+             assert!(
+                 matches!(report.result, Err(Error::Canceled)),
+                 "{:?}",
+-- 
+2.43.0
+

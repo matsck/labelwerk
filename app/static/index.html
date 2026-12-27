@@ -1,0 +1,356 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later — Copyright (C) 2026 the Labelwerk authors -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f766e">
+  <title>Labelwerk</title>
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icon-192.png" type="image/png" sizes="192x192">
+  <!-- Home screens need PNGs: iOS ignores SVG here and shows a letter instead. -->
+  <link rel="apple-touch-icon" href="apple-touch-icon.png?v=2" sizes="180x180">
+  <link rel="apple-touch-icon-precomposed" href="apple-touch-icon.png?v=2" sizes="180x180">
+  <meta name="apple-mobile-web-app-title" content="Labels">
+  <meta name="application-name" content="Labelwerk">
+  <link rel="manifest" href="manifest.webmanifest?v=2">
+  <link rel="stylesheet" href="app.css">
+  <script src="theme.js"></script>
+</head>
+<body>
+  <!-- Login: shown instead of the app when this browser isn't logged in -->
+  <div class="login-screen" id="login-screen" hidden>
+    <form class="card login-card" id="login-form">
+      <img src="icon.svg" alt="" width="56" height="56">
+      <h1>Labelwerk</h1>
+      <p class="muted" id="login-intro">Log in once on this device; it stays logged in.</p>
+      <label class="field"><span>Password</span>
+        <input type="password" id="login-password" name="password" autocomplete="current-password" required minlength="8" maxlength="200">
+      </label>
+      <p class="login-error" id="login-error" role="alert" hidden></p>
+      <button class="btn primary" type="submit" id="login-submit">Log in</button>
+      <p class="muted small">Forgot the password? On the server: <code>labelwerk-admin password</code></p>
+    </form>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <img src="icon.svg" alt="" width="28" height="28">
+      <span>Labelwerk</span>
+    </div>
+    <button class="status" id="status" type="button" title="Printer status">
+      <span class="dot"></span><span class="status-text">Connecting…</span>
+    </button>
+    <label class="size-pick printer-pick" id="printer-pick" hidden>
+      <span class="sr-only">Printer</span>
+      <select id="printer-select" aria-label="Printer this device prints to"></select>
+    </label>
+    <label class="size-pick">
+      <span class="sr-only">Label size</span>
+      <select id="size-select" aria-label="Label size"></select>
+    </label>
+    <button class="icon-btn" id="help-btn" type="button" aria-label="Help" title="Help">?</button>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" class="tab" data-tab="design" aria-selected="true">Design</button>
+    <button role="tab" class="tab" data-tab="batch" aria-selected="false">Batch<span class="wide-only"> print</span></button>
+    <button role="tab" class="tab" data-tab="queue" aria-selected="false">Queue <span class="badge" id="queue-badge" hidden></span></button>
+    <button role="tab" class="tab" data-tab="settings" aria-selected="false">Settings</button>
+  </nav>
+
+  <main>
+    <!-- ================================================================ Design -->
+    <section class="panel" id="tab-design" role="tabpanel">
+      <div class="design">
+        <aside class="tools card">
+          <h2 class="tools-title">Add</h2>
+          <div class="tool-grid">
+            <button class="tool" data-add="text" type="button"><span class="ti">T</span>Text</button>
+            <button class="tool" data-add="qr" type="button"><span class="ti">▦</span>QR code</button>
+            <button class="tool" data-add="image" type="button"><span class="ti">▣</span>Image</button>
+            <button class="tool" data-add="rect" type="button"><span class="ti">▭</span>Box</button>
+            <button class="tool" data-add="line" type="button"><span class="ti">—</span>Line</button>
+          </div>
+          <h2 class="tools-title">Template</h2>
+          <div class="tool-row">
+            <button class="btn" id="tpl-new" type="button">New</button>
+            <button class="btn" id="tpl-open" type="button">Open</button>
+            <button class="btn" id="tpl-save" type="button">Save</button>
+          </div>
+          <p class="tpl-name" id="tpl-name">Unsaved label</p>
+          <h2 class="tools-title">Edit</h2>
+          <div class="tool-row">
+            <button class="btn" id="undo" type="button" title="Undo (Ctrl+Z)">↶ Undo</button>
+            <button class="btn" id="redo" type="button" title="Redo (Ctrl+Y)">↷ Redo</button>
+          </div>
+          <label class="check"><input type="checkbox" id="snap" checked> Snap to 0.5 mm</label>
+          <input type="file" id="image-input" accept="image/*" hidden>
+        </aside>
+
+        <div class="stage-wrap">
+          <div class="stage" id="stage">
+            <div class="label-frame" id="label-frame">
+              <canvas id="canvas"></canvas>
+              <div class="margins" id="margins"></div>
+              <div class="overlay" id="overlay"></div>
+            </div>
+          </div>
+          <p class="stage-hint" id="stage-hint">Black and white preview at the printer's resolution — this is exactly what prints.</p>
+
+          <div class="printbar card">
+            <div class="pb-group">
+              <label class="pb-label" for="copies">Copies</label>
+              <div class="stepper">
+                <button type="button" data-step="-1" data-for="copies" aria-label="Fewer">−</button>
+                <input type="number" id="copies" min="1" max="100" value="1" inputmode="numeric">
+                <button type="button" data-step="1" data-for="copies" aria-label="More">+</button>
+              </div>
+            </div>
+            <div class="pb-group counter-range" id="counter-range" hidden>
+              <span class="pb-label">Numbers <code>{N}</code></span>
+              <div class="range">
+                <input type="number" id="n-from" value="1" min="0" inputmode="numeric" aria-label="From">
+                <span>to</span>
+                <input type="number" id="n-to" value="10" min="0" inputmode="numeric" aria-label="To">
+              </div>
+            </div>
+            <div class="pb-summary" id="pb-summary">1 label</div>
+            <button class="btn primary big" id="print-design" type="button">Print</button>
+          </div>
+        </div>
+
+        <aside class="props card" id="props">
+          <div class="props-empty" id="props-empty">
+            <p><strong>Nothing selected.</strong></p>
+            <p>Add something from the left, or tap an item on the label to edit it.</p>
+            <p class="muted">Tip: type <code>{N}</code> in any text or QR code to count up — <code>{N:3}</code> gives 001, 002, …</p>
+          </div>
+          <div id="props-body" hidden></div>
+          <div class="layers">
+            <h2 class="tools-title">Layers</h2>
+            <ol id="layers"></ol>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================ Batch -->
+    <section class="panel" id="tab-batch" role="tabpanel" hidden>
+      <div class="batch">
+        <label class="dropzone card" id="dropzone">
+          <input type="file" id="batch-input" accept=".pdf,application/pdf,image/*" multiple hidden>
+          <span class="dz-icon">⤒</span>
+          <span class="dz-title" id="dz-title">Drop PDFs or images here</span>
+          <span class="dz-sub" id="dz-sub">or tap to choose · every PDF page becomes a label · several files print as one continuous strip</span>
+        </label>
+
+        <div class="batch-body" id="batch-body" hidden>
+          <div class="batch-head card">
+            <div>
+              <h2 id="batch-title"></h2>
+              <p class="muted" id="batch-info"></p>
+            </div>
+            <div class="batch-controls">
+              <div class="seg" id="render-seg" role="group" aria-label="Black and white conversion">
+                <button type="button" data-render="sharp" aria-pressed="true">Sharp (text)</button>
+                <button type="button" data-render="dither" aria-pressed="false">Photo (dots)</button>
+              </div>
+              <div class="set-all">
+                <span>All pages:</span>
+                <button class="btn small" type="button" data-setall="0">0</button>
+                <button class="btn small" type="button" data-setall="1">1</button>
+                <button class="btn small" type="button" data-setall="2">2</button>
+              </div>
+              <button class="btn ghost" id="batch-clear" type="button">Clear all</button>
+            </div>
+          </div>
+          <div id="files" class="files"></div>
+          <div class="printbar card batch-printbar">
+            <div class="pb-summary" id="batch-summary">0 labels</div>
+            <button class="btn primary big" id="print-batch" type="button">Print</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ Settings -->
+    <!-- ================================================================ Queue -->
+    <section class="panel" id="tab-queue" role="tabpanel" hidden>
+      <div class="queue">
+        <div class="queue-head">
+          <div>
+            <h2>Print queue <button class="btn small ghost" type="button" data-open-log>Log</button></h2>
+            <p class="muted small" id="q-summary">Prints wait here while the printer is off or busy, and go out one after the other.</p>
+          </div>
+          <div class="queue-controls">
+            <button class="btn" id="q-pause" type="button">Pause queue</button>
+          </div>
+        </div>
+        <p class="q-notice" id="q-notice" hidden></p>
+        <div class="q-list" id="q-pending"></div>
+        <div id="q-others-wrap" hidden>
+          <h3 class="q-section">Sent from other computers</h3>
+          <p class="muted small">Prints from print dialogs (e.g. Windows; deprecated, upload the file here instead) go straight to the printer; they can be cancelled here.</p>
+          <div class="q-list" id="q-others"></div>
+        </div>
+        <div id="q-finished-wrap" hidden>
+          <div class="q-section-row">
+            <h3 class="q-section">Finished (last 24 hours)</h3>
+            <button class="btn small" id="q-clear" type="button">Clear finished</button>
+          </div>
+          <div class="q-list" id="q-finished"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-settings" role="tabpanel" hidden>
+      <div class="settings">
+        <div class="card">
+          <h2>This device</h2>
+          <p class="muted">Only for this browser on this device — other phones and computers keep their own choices.</p>
+          <div class="pref-row">
+            <span class="pref-label">Appearance</span>
+            <div class="seg" id="pref-theme" role="group" aria-label="Appearance">
+              <button type="button" data-theme-choice="system">System</button>
+              <button type="button" data-theme-choice="light">Light</button>
+              <button type="button" data-theme-choice="dark">Dark</button>
+            </div>
+          </div>
+          <div class="pref-row">
+            <span class="pref-label">Batch print starts in</span>
+            <div class="seg" id="pref-render" role="group" aria-label="Default black and white mode for batch printing">
+              <button type="button" data-render-choice="sharp">Sharp (text)</button>
+              <button type="button" data-render-choice="dither">Photo (dots)</button>
+            </div>
+          </div>
+          <div class="pref-row">
+            <span class="pref-label">Designer</span>
+            <label class="check"><input type="checkbox" id="pref-snap"> Snap to 0.5 mm</label>
+          </div>
+          <p><button class="btn ghost small" id="pref-reset" type="button">Reset this device</button></p>
+        </div>
+        <div class="card">
+          <h2 class="card-head">Printer <select id="printer-info-pick" aria-label="Printer to show" hidden></select></h2>
+          <dl class="kv" id="printer-info"></dl>
+          <p><button class="btn small" type="button" data-open-log>Show log</button></p>
+          <details id="printer-raw" class="raw" hidden>
+            <summary>For troubleshooting: raw printer status</summary>
+            <p class="muted small">The printer's status registers, as it reports them.</p>
+            <pre id="printer-raw-text"></pre>
+          </details>
+        </div>
+        <div class="card" id="printers-card" hidden>
+          <h2>Printers <span class="shared-tag">shared by all devices</span></h2>
+          <div class="pref-row">
+            <span class="pref-label">Queue</span>
+            <div class="seg" id="queue-mode" role="group" aria-label="How prints are shared out">
+              <button type="button" data-queue-mode="printer">Per printer</button>
+              <button type="button" data-queue-mode="shared">Shared</button>
+            </div>
+          </div>
+          <p class="muted small" id="queue-mode-note"></p>
+          <div class="pref-row" id="run-row">
+            <span class="pref-label">A printer takes</span>
+            <select id="run-labels" aria-label="Labels a printer takes at a time"></select>
+          </div>
+          <div id="printer-list"></div>
+        </div>
+        <div class="card">
+          <h2>Print darkness <span class="shared-tag">shared by all devices</span></h2>
+          <p class="muted">How much heat the printhead uses per dot, 1 (light) to 15 (dark). Applies to everything printed from Labelwerk.</p>
+          <div class="pref-row">
+            <span class="pref-label">Darkness</span>
+            <label class="check"><input type="checkbox" id="dark-default"> Printer default</label>
+            <div class="dark-pick">
+              <button class="btn small" type="button" id="dark-minus" aria-label="Lighter">−</button>
+              <input type="range" id="dark-range" min="1" max="15" step="1" aria-label="Darkness 1 to 15">
+              <button class="btn small" type="button" id="dark-plus" aria-label="Darker">+</button>
+              <output id="dark-value" for="dark-range">8</output>
+            </div>
+          </div>
+          <div class="pref-row">
+            <span class="pref-label">Find the best value</span>
+            <select id="dark-test-printer" aria-label="Printer for the darkness test" hidden></select>
+            <select id="dark-test-size" aria-label="Label size for the darkness test"></select>
+            <button class="btn" type="button" id="dark-test">Print darkness test</button>
+          </div>
+          <p class="muted small">The test prints one label with strips at different darkness levels around the current one, each numbered. Compare the black patches and the thin lines, pick the strip that looks best and set its number here.</p>
+        </div>
+        <div class="card">
+          <h2>Label sizes &amp; print direction <span class="shared-tag">shared by all devices</span></h2>
+          <p class="muted">Each size needs calibrating once. Print a test label, hold it the way you read it, and pick the setting where the arrow points up, <strong>L</strong> is on the left and the frame is complete.</p>
+          <div id="size-list"></div>
+          <form class="add-size" id="add-size">
+            <span>Add size</span>
+            <input type="number" id="add-w" min="5" max="120" step="1" placeholder="Width" aria-label="Width in mm" required>
+            <span>×</span>
+            <input type="number" id="add-h" min="5" max="120" step="1" placeholder="Height" aria-label="Height in mm" required>
+            <span>mm</span>
+            <button class="btn" type="submit">Add</button>
+          </form>
+        </div>
+        <div class="card">
+          <h2>Access <span class="shared-tag">shared by all devices</span></h2>
+          <div id="access"><p class="muted">Loading…</p></div>
+        </div>
+        <div class="card">
+          <h2>Help</h2>
+          <p><button class="btn" type="button" data-doc="user-guide">Open user guide</button>
+             <button class="btn" type="button" data-doc="technical">Technical reference</button></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Job progress -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden>
+    <span class="toast-icon" id="toast-icon"></span>
+    <span class="toast-text" id="toast-text"></span>
+    <button class="btn small" id="toast-action" type="button" hidden></button>
+    <button class="toast-close" id="toast-close" type="button" aria-label="Dismiss">×</button>
+  </div>
+
+  <!-- Generic dialog -->
+  <dialog id="dialog">
+    <form method="dialog" class="dlg">
+      <h2 id="dlg-title"></h2>
+      <div id="dlg-body"></div>
+      <div class="dlg-actions" id="dlg-actions"></div>
+    </form>
+  </dialog>
+
+  <!-- Help -->
+  <dialog id="help" class="help">
+    <div class="help-head">
+      <div class="seg" id="help-tabs"></div>
+      <a id="help-raw" class="muted small" href="#" target="_blank" rel="noopener">Markdown</a>
+      <button class="icon-btn" id="help-close" type="button" aria-label="Close">×</button>
+    </div>
+    <article class="doc" id="help-body"></article>
+  </dialog>
+
+  <dialog id="log-dlg" class="help log-dlg" aria-labelledby="log-title">
+    <div class="help-head log-head">
+      <h2 id="log-title">Log</h2>
+      <div class="seg" id="log-filter" role="group" aria-label="Show">
+        <button type="button" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" data-filter="printer" aria-pressed="false">Printer</button>
+        <button type="button" data-filter="app" aria-pressed="false">Labelwerk</button>
+        <button type="button" data-filter="problems" aria-pressed="false">Problems</button>
+      </div>
+      <div class="log-actions">
+        <button class="btn small" id="log-copy" type="button">Copy</button>
+        <button class="btn small" id="log-download" type="button">Download</button>
+        <button class="icon-btn" id="log-close" type="button" aria-label="Close">×</button>
+      </div>
+    </div>
+    <p class="log-note muted small" id="log-note" hidden></p>
+    <div class="log-body" id="log-body" role="log" aria-live="polite"></div>
+  </dialog>
+
+  <script src="vendor/qrcode.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,311 @@
+From 2028708fd1a37b05c1ddd15402b62c39c6821db9 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 11 Dec 2026 22:35:34 +0000
+Subject: [PATCH 08/20] Stop a run when its job is canceled
+
+Cancel-Job only set the job's cancel flag, which the framework checks
+between retries; a run in progress went on to its last label. The run now
+checks the flag before every block and while waiting for the printer, and
+sends STOP_PRINT when it is set (Error::Canceled). A job canceled
+mid-print reports Completed to the framework, which keeps its Canceled
+state instead of overwriting it with Aborted.
+
+Mock runs check the flag while they simulate printing.
+---
+ crates/supvan-app/src/ipp_job.rs    |  8 +++--
+ crates/supvan-app/src/ipp_server.rs |  8 +++++
+ crates/supvan-app/src/job.rs        | 41 +++++++++++++++++++-----
+ crates/supvan-proto/src/error.rs    |  4 +++
+ crates/supvan-proto/src/printer.rs  | 49 +++++++++++++++++++++++++++--
+ 5 files changed, 98 insertions(+), 12 deletions(-)
+
+diff --git a/crates/supvan-app/src/ipp_job.rs b/crates/supvan-app/src/ipp_job.rs
+index fab26f1..8fb5cb1 100644
+--- a/crates/supvan-app/src/ipp_job.rs
++++ b/crates/supvan-app/src/ipp_job.rs
+@@ -35,6 +35,8 @@ pub struct JobSpec<'a> {
+     pub print_quality: Option<u8>,
+     /// IPP job id — lets a retried job resume where it was interrupted.
+     pub job_id: u32,
++    /// Set by Cancel-Job; a run in progress stops at its next block.
++    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+ }
+ 
+ /// Open the job's device, or fail it as OFFLINE so the job is held.
+@@ -181,7 +183,7 @@ pub async fn run_cups_raster_job(
+             };
+             if job.is_none() {
+                 let mut j: KsJob = RasterDriver::start_job(&handle, &options, &dev)?;
+-                j.set_job(spec.job_id);
++                j.set_job(spec.job_id, spec.cancel.clone());
+                 job = Some(j);
+             }
+             let state = job.as_mut().unwrap();
+@@ -195,7 +197,7 @@ pub async fn run_cups_raster_job(
+             let options = JobOptions::from_cups_v1(width, height, bpp, bpl, copies);
+             if job.is_none() {
+                 let mut j: KsJob = RasterDriver::start_job(&handle, &options, &dev)?;
+-                j.set_job(spec.job_id);
++                j.set_job(spec.job_id, spec.cancel.clone());
+                 job = Some(j);
+             }
+             let state = job.as_mut().unwrap();
+@@ -645,7 +647,7 @@ pub async fn run_jpeg_job(
+     };
+ 
+     let mut job: KsJob = RasterDriver::start_job(&handle, &options, &dev)?;
+-    job.set_job(spec.job_id);
++    job.set_job(spec.job_id, spec.cancel.clone());
+     RasterDriver::start_page(&mut job, &options, 0, &dev)?;
+     let w = label_w as usize;
+     for y in 0..label_h as usize {
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 35588d4..fcc0fad 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -345,6 +345,7 @@ async fn run_one_job(
+         copies,
+         print_quality: ctx.print_quality,
+         job_id: ctx.id,
++        cancel: ctx.cancel_flag.clone(),
+     };
+     // The loaded roll's size (from its RFID tag) when known, else the
+     // first configured size, else 40×30 mm (hundredths of a mm).
+@@ -363,6 +364,13 @@ async fn run_one_job(
+     } else {
+         run_cups_raster_job(&spec, media_size, &raster).await
+     };
++    // A job canceled mid-print ends as "completed" towards the framework,
++    // which keeps its Canceled state (a failure would overwrite it with
++    // Aborted).
++    if ctx.is_canceled() {
++        log::info!("job {}: canceled", ctx.id);
++        return JobOutcome::Completed;
++    }
+     match result {
+         Ok(()) => JobOutcome::Completed,
+         // A clearable physical condition — printer off / BT down, paper
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 17bffdc..042e62e 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -250,6 +250,8 @@ pub struct KsJob {
+     skip: usize,
+     /// This attempt starts with a blank label (`SUPVAN_RESUME_FEED`).
+     lead_blank: bool,
++    /// Set when the IPP job is canceled: stops the run at the next block.
++    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+     /// Labels of this job handled so far in this attempt (printed, skipped,
+     /// or sent in an earlier chunk), in job order.
+     labels_seen: usize,
+@@ -301,6 +303,7 @@ impl KsJob {
+             job_id: None,
+             skip: 0,
+             lead_blank: false,
++            cancel: None,
+             labels_seen: 0,
+         }
+     }
+@@ -352,8 +355,13 @@ impl KsJob {
+ 
+     /// Attach the IPP job id: a retry of a job that was interrupted resumes
+     /// after the labels its earlier attempts printed (`SUPVAN_RESUME`).
+-    pub(crate) fn set_job(&mut self, job_id: u32) {
++    pub(crate) fn set_job(
++        &mut self,
++        job_id: u32,
++        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
++    ) {
+         self.job_id = Some(job_id);
++        self.cancel = Some(cancel);
+         self.skip = if *RESUME_ON { progress_of(job_id) } else { 0 };
+         self.lead_blank = *RESUME_ON && *RESUME_FEED && *CONTINUOUS && feed_pending(job_id);
+         if self.skip > 0 {
+@@ -389,22 +397,39 @@ impl KsJob {
+     }
+ 
+     /// Print one copy of the page, or simulate it on the mock.
+-    async fn print(dev: &KsDevice, buffers: &[page::PrintBuffer]) -> Result<(), JobFailure> {
+-        Self::print_run(dev, &[buffers]).await.0
++    async fn print(&self, dev: &KsDevice, buffers: &[page::PrintBuffer]) -> Result<(), JobFailure> {
++        self.print_run(dev, &[buffers]).await.0
++    }
++
++    fn is_canceled(&self) -> bool {
++        self.cancel
++            .as_ref()
++            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+     }
+ 
+     /// Print labels back to back in one printer run, or simulate it on the
+     /// mock. Also returns how many labels are known to have printed (all of
+     /// them on success; what the printer's counter says on failure).
+     async fn print_run(
++        &self,
+         dev: &KsDevice,
+         labels: &[&[page::PrintBuffer]],
+     ) -> (Result<(), JobFailure>, usize) {
++        if self.is_canceled() {
++            return (Err(JobFailure::other("canceled")), 0);
++        }
+         let Some(printer) = dev.printer().await else {
+             // Mock device: simulate the print delay, then check the simulator
+             // for a queued failure. Dumps already happened, so the operator
+             // can still inspect the output even on a simulated abort.
+-            tokio::time::sleep(mock::controller().delay()).await;
++            let until = Instant::now() + mock::controller().delay();
++            while Instant::now() < until {
++                if self.is_canceled() {
++                    log::info!("KsJob: mock — run canceled");
++                    return (Err(JobFailure::other("canceled")), 0);
++                }
++                tokio::time::sleep(Duration::from_millis(50)).await;
++            }
+             if let Some(f) = mock::controller().take_print_failure() {
+                 let printed = mock::controller().fail_after().min(labels.len());
+                 log::info!(
+@@ -416,7 +441,9 @@ impl KsJob {
+             log::info!("KsJob: mock — dumped, no transfer");
+             return (Ok(()), labels.len());
+         };
+-        let report = printer.print_run_tracked(labels).await;
++        let report = printer
++            .print_run_cancellable(labels, self.cancel.as_deref())
++            .await;
+         let result = match report.result {
+             Ok(()) => Ok(()),
+             Err(ProtoError::InvalidResponse(msg)) => {
+@@ -488,7 +515,7 @@ impl KsJob {
+             if copies > 1 {
+                 log::info!("print_page: copy {copy}/{copies}");
+             }
+-            outcome = Self::print(dev, &buffers).await;
++            outcome = self.print(dev, &buffers).await;
+             if outcome.is_err() {
+                 self.note_progress(index);
+                 break;
+@@ -576,7 +603,7 @@ impl KsJob {
+                 ""
+             }
+         );
+-        let (outcome, printed) = Self::print_run(dev, &labels).await;
++        let (outcome, printed) = self.print_run(dev, &labels).await;
+         // The blank label isn't one of the job's labels.
+         let blank_out = with_blank && printed > 0;
+         let printed = printed.saturating_sub(usize::from(with_blank));
+diff --git a/crates/supvan-proto/src/error.rs b/crates/supvan-proto/src/error.rs
+index 4712e8e..b188979 100644
+--- a/crates/supvan-proto/src/error.rs
++++ b/crates/supvan-proto/src/error.rs
+@@ -14,6 +14,10 @@ pub enum Error {
+     #[error("timed out waiting for {0}")]
+     Timeout(&'static str),
+ 
++    /// The job was canceled while it printed; the printer was told to stop.
++    #[error("canceled")]
++    Canceled,
++
+     #[error("I/O error: {0}")]
+     Io(#[from] std::io::Error),
+ 
+diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
+index 4588081..30434e2 100644
+--- a/crates/supvan-proto/src/printer.rs
++++ b/crates/supvan-proto/src/printer.rs
+@@ -418,6 +418,17 @@ impl Printer {
+     /// completely sent. Without a usable counter it is 0: a resume then
+     /// reprints from the start, as before.
+     pub async fn print_run_tracked(&self, labels: &[&[[u8; PRINT_BUF_SIZE]]]) -> RunReport {
++        self.print_run_cancellable(labels, None).await
++    }
++
++    /// [`print_run_tracked`](Self::print_run_tracked) that stops — tells the
++    /// printer STOP_PRINT and returns [`Error::Canceled`] — as soon as
++    /// `cancel` is set (checked before every block and while waiting).
++    pub async fn print_run_cancellable(
++        &self,
++        labels: &[&[[u8; PRINT_BUF_SIZE]]],
++        cancel: Option<&std::sync::atomic::AtomicBool>,
++    ) -> RunReport {
+         let packing = self.transport.flow().packing();
+         // Copies of a label share their buffers: compress each distinct label
+         // once (LZMA is slow, and 999 copies would hold 999 compressed copies).
+@@ -453,7 +464,9 @@ impl Printer {
+             self.run_peak.store(0, Relaxed);
+             self.run_total.store(pages.len() as u32, Relaxed);
+         }
+-        let result = self.print_compressed(&pages, &mut start, &mut sent).await;
++        let result = self
++            .print_compressed(&pages, &mut start, &mut sent, cancel)
++            .await;
+         if result.is_ok() {
+             self.run_start
+                 .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+@@ -514,7 +527,9 @@ impl Printer {
+         pages: &[&CompressedPage],
+         start_count: &mut Option<u16>,
+         labels_sent: &mut usize,
++        cancel: Option<&std::sync::atomic::AtomicBool>,
+     ) -> Result<()> {
++        let canceled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+         if pages.is_empty() {
+             return Ok(());
+         }
+@@ -543,6 +558,11 @@ impl Printer {
+             }
+             let mut speed = page.speed;
+             for (i, block) in page.blocks.iter().enumerate() {
++                if canceled() {
++                    log::info!("run canceled before label {} of {}", label + 1, pages.len());
++                    let _ = self.stop_print().await;
++                    return Err(Error::Canceled);
++                }
+                 let (before, printing) = match self
+                     .poll_status(
+                         "the printer buffer to drain",
+@@ -598,9 +618,17 @@ impl Printer {
+         let still_buffered = self
+             .poll_status("print completion", COMPLETION_WAIT, STATUS_POLL, |s| {
+                 log::debug!("completion poll: {}", s.summary());
+-                (!s.printing && !s.device_busy).then_some(s.buf_full)
++                if canceled() {
++                    return Some(None);
++                }
++                (!s.printing && !s.device_busy).then_some(Some(s.buf_full))
+             })
+             .await?;
++        let Some(still_buffered) = still_buffered else {
++            log::info!("run canceled while the printer worked through its buffer");
++            let _ = self.stop_print().await;
++            return Err(Error::Canceled);
++        };
+         if still_buffered {
+             return Err(Error::InvalidResponse(
+                 "printer stopped with data still buffered — the page did not finish".into(),
+@@ -912,6 +940,23 @@ mod tests {
+             }
+         }
+ 
++        #[tokio::test]
++        async fn a_canceled_run_stops_the_printer() {
++            let labels = four_labels();
++            let refs: Vec<&[[u8; PRINT_BUF_SIZE]]> = labels.iter().map(|l| &l[..]).collect();
++            let (printer, state) = counting_printer(&labels, |_| {});
++            let flag = std::sync::atomic::AtomicBool::new(true);
++            let report = printer.print_run_cancellable(&refs, Some(&flag)).await;
++            assert!(
++                matches!(report.result, Err(Error::Canceled)),
++                "{:?}",
++                report.result
++            );
++            let s = state.lock().unwrap();
++            assert_eq!(s.committed, 0, "nothing sent after the cancel");
++            assert!(!s.printing, "STOP_PRINT sent");
++        }
++
+         #[tokio::test]
+         async fn a_complete_run_reports_every_label() {
+             let labels = four_labels();
+-- 
+2.43.0
+

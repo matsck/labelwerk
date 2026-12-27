@@ -1,0 +1,101 @@
+From bd5bdc7f1963e0023e15f69064c4955f48b543f1 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 11 Dec 2026 18:21:54 +0000
+Subject: [PATCH 02/20] Mirror 1 bpp raster lines for the printhead like
+ dithered lines
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Contone (8/24 bpp) lines go through Ditherer::line, which places output
+dot x at width-1-x because the printhead needs the image mirrored. 1 bpp
+lines skipped that step and were appended as-is, so every 1-bit page —
+PWG/CUPS black_1, which is the only raster type advertised and what most
+IPP clients send — printed mirror-imaged (seen on a T50M Pro: "Test"
+came out reversed while JPEG and dithered pages read correctly).
+
+1 bpp lines are now mirrored the same way before they are appended. A
+label sent as black_1 and as sgray_8 reaches the printhead in the same
+orientation.
+---
+ crates/supvan-app/src/job.rs | 50 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 6120112..38f0051 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -248,6 +248,20 @@ impl KsJob {
+     }
+ }
+ 
++/// Mirror one MSB-first 1 bpp row of `width` dots into `out` (zeroed by the
++/// caller, at least `ceil(width/8)` bytes): source dot `x` lands at
++/// `width-1-x`, matching [`Ditherer::line`]. Padding past `width` is ignored.
++fn mirror_1bpp_line(line: &[u8], width: u32, out: &mut [u8]) {
++    let width = width as usize;
++    for x in 0..width {
++        let Some(&byte) = line.get(x / 8) else { break };
++        if byte & (0x80 >> (x % 8)) != 0 {
++            let mx = width - 1 - x;
++            out[mx / 8] |= 0x80 >> (mx % 8);
++        }
++    }
++}
++
+ #[async_trait::async_trait]
+ impl RasterDriver for KsJob {
+     type Device = KsDevice;
+@@ -288,7 +302,17 @@ impl RasterDriver for KsJob {
+                     options.bits_per_pixel
+                 )));
+             }
+-            return self.append_line(y, line);
++            // A 1 bpp source is already dots, but it still has to be mirrored
++            // for the printhead exactly like the dithered path does
++            // (`Ditherer::line` places output bit `x` at `width-1-x`).
++            // Appending it unmirrored printed every 1-bit page — PWG/CUPS
++            // `black_1`, i.e. most IPP clients — mirror-imaged.
++            let mut mono = std::mem::take(&mut self.mono);
++            mono.fill(0);
++            mirror_1bpp_line(line, self.width, &mut mono);
++            let appended = self.append_line(y, &mono);
++            self.mono = mono;
++            return appended;
+         };
+         if let Some(acc) = &mut self.pgm_acc {
+             acc.push_line(y, &gray);
+@@ -336,6 +360,30 @@ impl RasterDriver for KsJob {
+ mod tests {
+     use super::*;
+ 
++    /// 1 bpp pages must come out mirrored for the printhead, the same as
++    /// dithered contone pages — otherwise 1-bit sources print mirror-imaged.
++    #[test]
++    fn one_bpp_lines_are_mirrored_like_dithered_lines() {
++        // 10 dots wide: leftmost dot set, plus padding bits that must not leak.
++        let line = [0b1000_0000u8, 0b0011_1111];
++        let mut out = [0u8; 2];
++        mirror_1bpp_line(&line, 10, &mut out);
++        assert_eq!(out, [0x00, 0b0100_0000], "dot 0 -> dot 9, padding ignored");
++
++        // Same picture through both paths gives the same packed row.
++        let w = 16u32;
++        let mut gray = vec![0xFFu8; 16];
++        gray[0] = 0x00;
++        gray[3] = 0x00;
++        let mut ditherer = Ditherer::new(DitherMode::Bayer, w);
++        let mut via_dither = vec![0u8; 2];
++        ditherer.line(&gray, 0, &mut via_dither);
++        let src = [0b1001_0000u8, 0x00];
++        let mut via_1bpp = vec![0u8; 2];
++        mirror_1bpp_line(&src, w, &mut via_1bpp);
++        assert_eq!(via_1bpp, via_dither);
++    }
++
+     /// CUPS may pad a 1 bpp scanline wider than the page needs; keeping that
+     /// padding shears every row, since `raster_to_column_major` re-reads the
+     /// buffer at `ceil(width/8)`.
+-- 
+2.43.0
+

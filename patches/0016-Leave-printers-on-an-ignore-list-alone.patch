@@ -1,0 +1,157 @@
+From c91d9b8274da992845e45da58ba1153faaa0fdc1 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Mon, 21 Dec 2026 11:39:40 +0000
+Subject: [PATCH 16/20] Leave printers on an ignore list alone
+
+SUPVAN_IGNORE lists printers (by printer name, advertised name or Bluetooth
+address, compared without case or punctuation) that discovery neither pairs
+nor adds, and that are dropped from the saved printer list at startup. For a
+neighbour's printer in range, or one removed on purpose: without this, every
+Supvan printer in range is paired and added again at the next start.
+---
+ crates/supvan-app/src/ipp_server.rs | 22 ++++++++++---
+ crates/supvan-discover/src/bt.rs    |  5 +++
+ crates/supvan-discover/src/lib.rs   | 51 +++++++++++++++++++++++++++++
+ 3 files changed, 73 insertions(+), 5 deletions(-)
+
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index f7ca738..9db53b9 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -120,8 +120,9 @@ impl DeviceBackend for SupvanDeviceBackend {
+             let driver = &family.driver_name;
+             let device_id = format!("MFG:Supvan;MDL:{};CMD:KASCRIPT;", family.make_and_model);
+             return (0..crate::mock::printer_count())
+-                .map(|i| {
+-                    let (uri, info) = crate::mock::device(i);
++                .map(crate::mock::device)
++                .filter(|(_, info)| !supvan_discover::is_ignored(&[info]))
++                .map(|(uri, info)| {
+                     log::info!("mock discovery: emitted {uri} (driver={driver})");
+                     DiscoveredDevice {
+                         info,
+@@ -195,6 +196,11 @@ impl DeviceBackend for SupvanDeviceBackend {
+                 .or_else(|| models::bt_model_for_name(&name).map(str::to_string))
+                 .unwrap_or_else(|| "T50 Series".to_string());
+             let info = format!("Supvan {model} {name}");
++            let address = bt.as_ref().map(|b| b.address.as_str()).unwrap_or("");
++            if supvan_discover::is_ignored(&[&name, &info, address]) {
++                log::info!("discover: {name} is on the ignore list (SUPVAN_IGNORE), not adding it");
++                continue;
++            }
+             let slug = slug(&name);
+             let uri = format!("{}{slug}", crate::device::SUPVAN_SCHEME);
+             let device_id = format!("MFG:Supvan;MDL:{model};CMD:SUPVAN;");
+@@ -644,11 +650,17 @@ fn prune_stale_supvan(registry: &PrinterRegistry) {
+     let mut guard = registry.write();
+     guard.retain(|p| {
+         let uri = &p.config.device_uri;
+-        let keep = crate::device::is_ours(uri);
+-        if !keep {
++        if !crate::device::is_ours(uri) {
+             log::info!("pruning legacy-scheme printer: {uri}");
++            return false;
++        }
++        // On the ignore list since it was added: forget it (SUPVAN_IGNORE).
++        let slug = uri.split("://").nth(1).unwrap_or("");
++        if supvan_discover::is_ignored(&[&p.config.name, slug]) {
++            log::info!("removing printer {} (on the ignore list)", p.config.name);
++            return false;
+         }
+-        keep
++        true
+     });
+ }
+ 
+diff --git a/crates/supvan-discover/src/bt.rs b/crates/supvan-discover/src/bt.rs
+index 68eb5a4..fd59585 100644
+--- a/crates/supvan-discover/src/bt.rs
++++ b/crates/supvan-discover/src/bt.rs
+@@ -191,6 +191,10 @@ pub fn list_candidates() -> Vec<BtCandidate> {
+         if get_bool_prop(props, "Paired").unwrap_or(false) {
+             continue;
+         }
++        if crate::is_ignored(&[&name, &address]) {
++            log::info!("bt discover: {name} ({address}) is on the ignore list, not pairing");
++            continue;
++        }
+         if !may_speak_spp(props) {
+             log::debug!("bt discover: {name} ({address}) — advertises no SPP, not pairing");
+             continue;
+@@ -207,6 +211,7 @@ pub fn list_candidates() -> Vec<BtCandidate> {
+     }
+ 
+     supvan_devices(&objects)
++        .filter(|(_, _, address, name)| !crate::is_ignored(&[name, address]))
+         .filter(|(_, props, address, name)| {
+             let spp = has_spp_uuid(props);
+             if !spp {
+diff --git a/crates/supvan-discover/src/lib.rs b/crates/supvan-discover/src/lib.rs
+index 06438fb..93da3f9 100644
+--- a/crates/supvan-discover/src/lib.rs
++++ b/crates/supvan-discover/src/lib.rs
+@@ -18,6 +18,39 @@ pub fn is_mock_mode() -> bool {
+     std::env::var("SUPVAN_MOCK").is_ok_and(|v| v == "1")
+ }
+ 
++/// Whether a printer is on the ignore list (`SUPVAN_IGNORE`): comma-separated
++/// printer names (as in `/ipp/print/<name>`), advertised device names or
++/// Bluetooth addresses, compared without case or punctuation. Ignored
++/// printers are neither paired nor added — for a neighbour's printer in
++/// range, or one that was removed on purpose.
++pub fn is_ignored(names: &[&str]) -> bool {
++    ignored_in(std::env::var("SUPVAN_IGNORE").ok().as_deref(), names)
++}
++
++fn ignored_in(list: Option<&str>, names: &[&str]) -> bool {
++    let Some(list) = list else { return false };
++    let wanted: Vec<String> = list
++        .split(',')
++        .map(normalize)
++        .filter(|s| !s.is_empty())
++        .collect();
++    !wanted.is_empty()
++        && names
++            .iter()
++            .map(|n| normalize(n))
++            .any(|n| !n.is_empty() && wanted.contains(&n))
++}
++
++/// Lower case, every run of other characters one `_`, none at the ends — the
++/// same shape the printer application gives printer names.
++fn normalize(s: &str) -> String {
++    s.split(|c: char| !c.is_ascii_alphanumeric())
++        .filter(|p| !p.is_empty())
++        .map(str::to_ascii_lowercase)
++        .collect::<Vec<_>>()
++        .join("_")
++}
++
+ /// Everything one discovery pass found, per transport.
+ pub struct Candidates {
+     pub usb: Vec<usb::UsbCandidate>,
+@@ -39,3 +72,21 @@ pub async fn scan_all() -> Candidates {
+     });
+     Candidates { usb, bt, ble }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ignore_list() {
++        assert!(!ignored_in(None, &["x"]));
++        assert!(!ignored_in(Some(""), &["x"]));
++        assert!(!ignored_in(Some(" , "), &[""]));
++        let l = Some("supvan_t50m_pro_t0001, AA:BB:CC:DD:EE:FF ,T0002");
++        assert!(ignored_in(l, &["Supvan T50M Pro T0001"]));
++        assert!(ignored_in(l, &["other", "aa:bb:cc:dd:ee:ff"]));
++        assert!(ignored_in(l, &["t0002"]));
++        assert!(!ignored_in(l, &["T0003", "11:22:33:44:55:66"]));
++        assert!(!ignored_in(l, &["t000"]), "whole names only");
++    }
++}
+-- 
+2.43.0
+

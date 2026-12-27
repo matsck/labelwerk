@@ -1,0 +1,74 @@
+From 47c384608c29414fca331949929e1108e837ad8b Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 25 Dec 2026 18:19:21 +0000
+Subject: [PATCH 22/22] Update serde_json and tokio past their security
+ advisories
+
+serde_json 1.0.150 -> 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and tokio
+1.52.3 -> 1.54.2 (RUSTSEC-2026-0386; past 1.54.0, RUSTSEC-2026-0384). The
+build uses --locked, so the lock file decides. Neither advisory has a route
+from the network here (the only JSON parsed is the service's own state
+file), but the update is cheap. tokio 1.54 needs Rust 1.85; the build
+already needs 1.88.
+---
+ Cargo.lock | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index e1b087b..64a731f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -47,7 +47,7 @@ version = "1.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
+ dependencies = [
+- "windows-sys 0.61.2",
++ "windows-sys 0.60.2",
+ ]
+ 
+ [[package]]
+@@ -58,7 +58,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
+ dependencies = [
+  "anstyle",
+  "once_cell_polyfill",
+- "windows-sys 0.61.2",
++ "windows-sys 0.60.2",
+ ]
+ 
+ [[package]]
+@@ -1297,9 +1297,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.150"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
+  "itoa",
+  "memchr",
+@@ -1376,7 +1376,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
+ dependencies = [
+  "libc",
+- "windows-sys 0.61.2",
++ "windows-sys 0.60.2",
+ ]
+ 
+ [[package]]
+@@ -1565,9 +1565,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "tokio"
+-version = "1.52.3"
++version = "1.54.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
++checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+ dependencies = [
+  "bytes",
+  "libc",
+-- 
+2.43.0
+

@@ -1,0 +1,57 @@
+[Unit]
+Description=Labelwerk (web label designer for the T50M Pro)
+Documentation=file:///opt/labelwerk/app/docs/technical.md
+After=network-online.target supvan-printer-app.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/labelwerk/app/labelwerk.py
+Environment=LABELWERK_PORT=80
+EnvironmentFile=-/etc/default/labelwerk
+# Memory: fewer allocator pools, and large buffers (label images, print
+# documents) straight back to the system when freed. Without these the
+# process stays at its peak after a big print (measured: Labelwerk 245 MB
+# instead of 45 MB, supvan-cups 19 MB instead of 11 MB).
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Restart=on-failure
+RestartSec=3
+
+# Runs as a throwaway system user; data lives in /var/lib/labelwerk.
+DynamicUser=yes
+StateDirectory=labelwerk
+UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# Sandbox. It parses files from anyone on the network (PDFs, images), so it
+# sees no devices, no home directories, a read-only system, and only the
+# system calls an ordinary service needs.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+# Resource ceilings (the PDF tools also run under prlimit).
+MemoryMax=1536M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

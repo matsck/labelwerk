@@ -1,0 +1,64 @@
+From 8fde3467c87b28651135402884cf395bd212097f Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Sun, 20 Dec 2026 11:00:13 +0000
+Subject: [PATCH 13/20] Give the mock a real-looking roll tag; stop two log
+ tests racing
+
+The mock roll now has a hex tag ID and code and a product number, shaped
+like a real tag, so clients can be tested against realistic values.
+
+The two log-buffer tests (patch 10) share the ring and could fail when
+run in parallel; they now take turns.
+
+(A PAPER_SKIP feed endpoint was tried here and dropped: the T50M Pro
+doesn't acknowledge PAPER_SKIP, like the other unimplemented commands.)
+---
+ crates/supvan-app/src/logbuf.rs | 5 +++++
+ crates/supvan-app/src/mock.rs   | 6 ++++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/crates/supvan-app/src/logbuf.rs b/crates/supvan-app/src/logbuf.rs
+index 004d6e3..aa9c2f6 100644
+--- a/crates/supvan-app/src/logbuf.rs
++++ b/crates/supvan-app/src/logbuf.rs
+@@ -147,8 +147,12 @@ pub fn init() {
+ mod tests {
+     use super::*;
+ 
++    /// The tests share the one ring; run them one at a time.
++    static SERIAL: Mutex<()> = Mutex::new(());
++
+     #[test]
+     fn keeps_the_last_lines_in_order_and_serves_increments() {
++        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+         let (_, start) = since(u64::MAX);
+         for i in 0..(CAPACITY + 50) {
+             push(Level::Info, "t", format!("line {i}"));
+@@ -169,6 +173,7 @@ mod tests {
+ 
+     #[test]
+     fn long_messages_are_cut() {
++        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+         push(Level::Warn, "t", "x".repeat(10_000));
+         let (lines, _) = since(0);
+         let l = lines.last().unwrap();
+diff --git a/crates/supvan-app/src/mock.rs b/crates/supvan-app/src/mock.rs
+index b536c56..ada6293 100644
+--- a/crates/supvan-app/src/mock.rs
++++ b/crates/supvan-app/src/mock.rs
+@@ -137,8 +137,10 @@ impl MockController {
+     /// The simulated roll: 40×30 mm with `SUPVAN_MOCK_REMAINING` labels left.
+     pub fn material(&self) -> supvan_proto::status::MaterialInfo {
+         supvan_proto::status::MaterialInfo {
+-            uuid: "MOCKROLL0001".into(),
+-            code: "MOCK".into(),
++            // Shaped like a real tag: 7-byte ID and 8-byte code, as hex.
++            uuid: "E0040150A1B2C3".into(),
++            code: "4D4F434B524F4C4C".into(),
++            sn: 30000,
+             width_mm: 40,
+             height_mm: 30,
+             gap_mm: 2,
+-- 
+2.43.0
+

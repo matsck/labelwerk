@@ -1,0 +1,529 @@
+From 4c231335732c8db605cd400b87b3594b303ef7d6 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 25 Dec 2026 18:16:44 +0000
+Subject: [PATCH 21/22] Guard the IPP port against requests from web pages;
+ media form off by default
+
+A web page opened in a browser on the same network could make that browser
+send requests to the IPP port: a cross-site POST with a text/plain body needs
+no CORS preflight, and the framework parses any body as IPP, so the page could
+print or cancel jobs. With DNS rebinding it could also read the answers. The
+media form (/media/<name>) could be posted the same way and writes a label
+size onto blank RFID tags.
+
+The framework's router now runs behind a middleware (src/guard.rs):
+
+- Host must be a name that can't be registered publicly (IP address, single
+  label, .local, .lan, .home.arpa, .internal, .localdomain, the machine's own
+  name) or be listed in SUPVAN_ALLOWED_HOSTS; else 421.
+- POSTs to /ipp/ must carry Content-Type: application/ipp (which browsers
+  can't send cross-site without a preflight); else 415.
+- A non-GET request carrying an Origin must come from the server's own
+  address; else 403.
+- The media form is served only with SUPVAN_MEDIA_FORM=1, and then accepts
+  posts only with an Origin naming the server.
+
+Server::run is replaced by the same steps (bind, DNS-SD, status poller,
+serve) with the layer added; axum is the framework's own version.
+---
+ Cargo.lock                          |   1 +
+ crates/supvan-app/Cargo.toml        |   3 +
+ crates/supvan-app/src/guard.rs      | 388 ++++++++++++++++++++++++++++
+ crates/supvan-app/src/ipp_server.rs |  40 ++-
+ crates/supvan-app/src/main.rs       |   1 +
+ 5 files changed, 432 insertions(+), 1 deletion(-)
+ create mode 100644 crates/supvan-app/src/guard.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index a69d299..e1b087b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1421,6 +1421,7 @@ name = "supvan-app"
+ version = "0.5.1"
+ dependencies = [
+  "async-trait",
++ "axum",
+  "bluer",
+  "dbus",
+  "dbus-crossroads",
+diff --git a/crates/supvan-app/Cargo.toml b/crates/supvan-app/Cargo.toml
+index 2998251..7c9d20f 100644
+--- a/crates/supvan-app/Cargo.toml
++++ b/crates/supvan-app/Cargo.toml
+@@ -14,6 +14,9 @@ ipp-printer-app = { workspace = true }
+ log = { workspace = true }
+ env_logger = { workspace = true }
+ async-trait = { workspace = true }
++# Router middleware for the checks in front of the IPP server (src/guard.rs);
++# the same axum the framework uses.
++axum = "0.8"
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ toml = "1"
+diff --git a/crates/supvan-app/src/guard.rs b/crates/supvan-app/src/guard.rs
+new file mode 100644
+index 0000000..64d5a9d
+--- /dev/null
++++ b/crates/supvan-app/src/guard.rs
+@@ -0,0 +1,388 @@
++//! Checks in front of the IPP server (the printing port).
++//!
++//! The framework answers whatever reaches it. A web page opened in a browser
++//! on the same network can make that browser send requests here: as a plain
++//! form or `text/plain` POST (no CORS preflight), or — after pointing its own
++//! domain at this machine (DNS rebinding) — as "same origin". So:
++//!
++//! * `Host` must be a name nobody can register publicly (an IP address, a
++//!   single-label name, `.local`, `.lan`, `.home.arpa`, `.internal`,
++//!   `.localdomain`, this machine's name) or one listed in
++//!   `SUPVAN_ALLOWED_HOSTS`; else 421. A rebinding page sends its own domain.
++//! * IPP requests must say `Content-Type: application/ipp`; else 415. A
++//!   browser can't send that type to another site without a preflight, which
++//!   this server never approves. IPP clients always send it.
++//! * A request that carries an `Origin` (browsers do, IPP clients don't) must
++//!   come from this server's own address; else 403.
++//! * The media form (`/media/<name>`, which records a label size and writes it
++//!   to blank RFID tags) is off unless `SUPVAN_MEDIA_FORM=1`; when on, a post
++//!   must come from its own page (an `Origin` naming this server).
++
++use std::sync::Arc;
++
++use axum::extract::{Request, State};
++use axum::http::{Method, StatusCode, header};
++use axum::middleware::Next;
++use axum::response::{IntoResponse, Response};
++
++/// Suffixes of names that can't be registered in public DNS.
++const LOCAL_SUFFIXES: [&str; 5] = [".local", ".lan", ".home.arpa", ".internal", ".localdomain"];
++
++#[derive(Debug, Clone, Default)]
++pub struct Policy {
++    /// Lower-case extra host names, from `SUPVAN_ALLOWED_HOSTS` and the
++    /// machine's own name.
++    pub hosts: Vec<String>,
++    /// Whether the media form is served.
++    pub media_form: bool,
++}
++
++impl Policy {
++    pub fn from_env() -> Self {
++        let mut hosts: Vec<String> = std::env::var("SUPVAN_ALLOWED_HOSTS")
++            .unwrap_or_default()
++            .split(',')
++            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
++            .filter(|h| !h.is_empty())
++            .collect();
++        if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
++            let name = name.trim().to_ascii_lowercase();
++            if !name.is_empty() {
++                hosts.push(name);
++            }
++        }
++        Policy {
++            hosts,
++            media_form: std::env::var("SUPVAN_MEDIA_FORM").is_ok_and(|v| v.trim() == "1"),
++        }
++    }
++}
++
++/// The host part of a `Host` header or an origin's authority, lower case,
++/// without port, brackets or trailing dot.
++fn host_name(authority: &str) -> String {
++    let a = authority.trim().to_ascii_lowercase();
++    let name = if let Some(rest) = a.strip_prefix('[') {
++        rest.split(']').next().unwrap_or("").to_string()
++    } else {
++        match a.rsplit_once(':') {
++            Some((h, p)) if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) => {
++                h.to_string()
++            }
++            _ => a.clone(),
++        }
++    };
++    name.trim_end_matches('.').to_string()
++}
++
++/// Whether `host` (a `Host` header value) is one this server answers to.
++pub fn host_allowed(host: &str, policy: &Policy) -> bool {
++    let name = host_name(host);
++    if name.is_empty() {
++        return false;
++    }
++    if name.parse::<std::net::IpAddr>().is_ok() || !name.contains('.') {
++        return true;
++    }
++    LOCAL_SUFFIXES.iter().any(|s| name.ends_with(s)) || policy.hosts.contains(&name)
++}
++
++/// Whether an `Origin` value names the same server as the `Host` header.
++fn same_origin(origin: &str, host: Option<&str>) -> bool {
++    let Some(host) = host else { return false };
++    let Some((scheme, authority)) = origin.trim().split_once("://") else {
++        return false;
++    };
++    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
++        return false;
++    }
++    authority
++        .trim_end_matches('/')
++        .eq_ignore_ascii_case(host.trim())
++}
++
++/// The decision for one request: `None` = let it through.
++pub fn refuse(
++    method: &Method,
++    path: &str,
++    host: Option<&str>,
++    origin: Option<&str>,
++    content_type: Option<&str>,
++    policy: &Policy,
++) -> Option<(StatusCode, &'static str)> {
++    if let Some(h) = host
++        && !host_allowed(h, policy)
++    {
++        return Some((
++            StatusCode::MISDIRECTED_REQUEST,
++            "Unknown host name. Add it to SUPVAN_ALLOWED_HOSTS to use it.\n",
++        ));
++    }
++    let reads = *method == Method::GET || *method == Method::HEAD;
++    if let Some(o) = origin
++        && !reads
++        && !same_origin(o, host)
++    {
++        return Some((
++            StatusCode::FORBIDDEN,
++            "Request from another site refused.\n",
++        ));
++    }
++    if path == "/media" || path.starts_with("/media/") {
++        if !policy.media_form {
++            return Some((
++                StatusCode::NOT_FOUND,
++                "The media form is off (SUPVAN_MEDIA_FORM=1 turns it on).\n",
++            ));
++        }
++        if !reads && origin.is_none() {
++            return Some((
++                StatusCode::FORBIDDEN,
++                "The media form only accepts posts from its own page.\n",
++            ));
++        }
++    }
++    if path.starts_with("/ipp/") && !reads {
++        let is_ipp = content_type.is_some_and(|t| {
++            t.split(';')
++                .next()
++                .unwrap_or("")
++                .trim()
++                .eq_ignore_ascii_case("application/ipp")
++        });
++        if !is_ipp {
++            return Some((
++                StatusCode::UNSUPPORTED_MEDIA_TYPE,
++                "Expected Content-Type: application/ipp.\n",
++            ));
++        }
++    }
++    None
++}
++
++/// axum middleware applying [`refuse`].
++pub async fn layer(State(policy): State<Arc<Policy>>, req: Request, next: Next) -> Response {
++    // Decide in a plain function: a borrow of the request (whose body isn't
++    // Sync) must not live across the await below.
++    if let Some(resp) = decide(&policy, &req) {
++        return resp;
++    }
++    next.run(req).await
++}
++
++fn decide(policy: &Policy, req: &Request) -> Option<Response> {
++    let text = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok());
++    let host = text(header::HOST)
++        .map(str::to_owned)
++        .or_else(|| req.uri().authority().map(|a| a.to_string()));
++    let (status, why) = refuse(
++        req.method(),
++        req.uri().path(),
++        host.as_deref(),
++        text(header::ORIGIN),
++        text(header::CONTENT_TYPE),
++        policy,
++    )?;
++    log::warn!(
++        "refused {} {}: {}",
++        req.method(),
++        req.uri().path(),
++        why.trim()
++    );
++    Some(
++        (
++            status,
++            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
++            why,
++        )
++            .into_response(),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn p() -> Policy {
++        Policy {
++            hosts: vec!["labels.fritz.box".into(), "myhost".into()],
++            media_form: false,
++        }
++    }
++    const IPP: Option<&str> = Some("application/ipp");
++
++    #[test]
++    fn local_names_pass_and_public_ones_dont() {
++        for h in [
++            "192.168.1.5:8631",
++            "[fe80::1]:8631",
++            "[::1]",
++            "localhost:8631",
++            "labels",
++            "labels.local",
++            "LABELS.LOCAL.",
++            "box.lan",
++            "x.home.arpa",
++            "labels.fritz.box:8631",
++        ] {
++            assert!(host_allowed(h, &p()), "{h}");
++        }
++        for h in [
++            "evil.example",
++            "labels.local.evil.example",
++            "",
++            "example.com:8631",
++        ] {
++            assert!(!host_allowed(h, &p()), "{h}");
++        }
++    }
++
++    #[test]
++    fn ipp_clients_pass() {
++        let post = Method::POST;
++        assert_eq!(
++            refuse(
++                &post,
++                "/ipp/print/T50",
++                Some("labels.local:8631"),
++                None,
++                IPP,
++                &p()
++            ),
++            None
++        );
++        assert_eq!(
++            refuse(
++                &post,
++                "/ipp/print/T50",
++                None,
++                None,
++                Some("application/ipp; charset=x"),
++                &p()
++            ),
++            None
++        );
++        assert_eq!(
++            refuse(
++                &Method::GET,
++                "/",
++                Some("192.168.1.5:8631"),
++                None,
++                None,
++                &p()
++            ),
++            None
++        );
++    }
++
++    #[test]
++    fn browser_tricks_are_refused() {
++        let post = Method::POST;
++        // A plain cross-site POST (text/plain body): no preflight, so refused by type.
++        let r = refuse(
++            &post,
++            "/ipp/print/T50",
++            Some("192.168.1.5:8631"),
++            Some("http://evil.example"),
++            Some("text/plain"),
++            &p(),
++        );
++        assert_eq!(r.unwrap().0, StatusCode::FORBIDDEN);
++        let r = refuse(
++            &post,
++            "/ipp/print/T50",
++            Some("192.168.1.5:8631"),
++            None,
++            Some("text/plain"),
++            &p(),
++        );
++        assert_eq!(r.unwrap().0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
++        // DNS rebinding: the page's own domain in Host.
++        let r = refuse(
++            &post,
++            "/ipp/print/T50",
++            Some("evil.example:8631"),
++            Some("http://evil.example:8631"),
++            IPP,
++            &p(),
++        );
++        assert_eq!(r.unwrap().0, StatusCode::MISDIRECTED_REQUEST);
++        let r = refuse(
++            &Method::GET,
++            "/",
++            Some("evil.example:8631"),
++            None,
++            None,
++            &p(),
++        );
++        assert_eq!(r.unwrap().0, StatusCode::MISDIRECTED_REQUEST);
++        // Opaque origin.
++        let r = refuse(
++            &post,
++            "/ipp/print/T50",
++            Some("labels.local:8631"),
++            Some("null"),
++            IPP,
++            &p(),
++        );
++        assert_eq!(r.unwrap().0, StatusCode::FORBIDDEN);
++    }
++
++    #[test]
++    fn media_form_is_off_unless_turned_on() {
++        let r = refuse(
++            &Method::GET,
++            "/media/T50",
++            Some("labels.local:8631"),
++            None,
++            None,
++            &p(),
++        );
++        assert_eq!(r.unwrap().0, StatusCode::NOT_FOUND);
++        let on = Policy {
++            media_form: true,
++            ..p()
++        };
++        assert_eq!(
++            refuse(
++                &Method::GET,
++                "/media/T50",
++                Some("labels.local:8631"),
++                None,
++                None,
++                &on
++            ),
++            None
++        );
++        let own = Some("http://labels.local:8631");
++        assert_eq!(
++            refuse(
++                &Method::POST,
++                "/media/T50",
++                Some("labels.local:8631"),
++                own,
++                None,
++                &on
++            ),
++            None
++        );
++        let r = refuse(
++            &Method::POST,
++            "/media/T50",
++            Some("labels.local:8631"),
++            None,
++            None,
++            &on,
++        );
++        assert_eq!(r.unwrap().0, StatusCode::FORBIDDEN);
++        let r = refuse(
++            &Method::POST,
++            "/media/T50",
++            Some("labels.local:8631"),
++            Some("http://evil.example"),
++            None,
++            &on,
++        );
++        assert_eq!(r.unwrap().0, StatusCode::FORBIDDEN);
++    }
++}
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 27c5b50..6eb9dc5 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -483,7 +483,7 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+         log::info!("listening on {host} only: printer not announced on the network");
+     }
+ 
+-    Server::run(ServerOptions {
++    serve(ServerOptions {
+         host: host.to_string(),
+         port,
+         printers: registry,
+@@ -498,6 +498,44 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+     .await
+ }
+ 
++/// What `Server::run` does, with [`crate::guard`] in front of the router:
++/// bind, start DNS-SD and the status poller, serve.
++async fn serve(opts: ServerOptions) -> std::io::Result<()> {
++    let addr = format!("{}:{}", opts.host, opts.port);
++    let listener = tokio::net::TcpListener::bind(&addr).await?;
++    log::info!("ipp-printer-app listening on http://{addr}");
++
++    let advertiser: Option<Arc<dyn ipp_printer_app::status::AdvertiserControl>> =
++        if opts.advertise_mdns {
++            match ipp_printer_app::mdns::Advertiser::register_all(&opts.printers, opts.port) {
++                Ok(adv) => Some(Arc::new(adv)),
++                Err(e) => {
++                    log::warn!("mdns: failed to register printers: {e}");
++                    None
++                }
++            }
++        } else {
++            None
++        };
++    let _status = ipp_printer_app::status::spawn(
++        opts.device_backend.clone(),
++        opts.printers.clone(),
++        advertiser.clone(),
++        opts.state_path.clone(),
++    );
++    let _advertiser = advertiser;
++
++    let policy = Arc::new(crate::guard::Policy::from_env());
++    if policy.media_form {
++        log::info!("media form on (SUPVAN_MEDIA_FORM=1)");
++    }
++    let router = Server::router(opts).layer(axum::middleware::from_fn_with_state(
++        policy,
++        crate::guard::layer,
++    ));
++    axum::serve(listener, router).await
++}
++
+ /// Whether `host` (the listen address) is reachable from this machine only.
+ fn is_local_only(host: &str) -> bool {
+     let h = host.trim_start_matches('[').trim_end_matches(']');
+diff --git a/crates/supvan-app/src/main.rs b/crates/supvan-app/src/main.rs
+index 1f225d0..6a70b5a 100644
+--- a/crates/supvan-app/src/main.rs
++++ b/crates/supvan-app/src/main.rs
+@@ -12,6 +12,7 @@ mod battery_provider;
+ mod device;
+ mod dump;
+ mod env;
++mod guard;
+ mod info;
+ mod ipp_job;
+ mod ipp_server;
+-- 
+2.43.0
+

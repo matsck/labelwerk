@@ -1,0 +1,70 @@
+# Runs every test suite against supvan-cups' simulated printer (no hardware):
+# supvan-cups is built with this project's patches, then tests/run_tests.sh.
+# Actions are pinned to commits and tools to versions, so a changed upstream
+# can't change what runs here without an edit to this file.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SUPVAN_BASE: 908430b89a7fa5bb6298155e1074b8af306ef5a0
+      SUPVAN_CLONE: /tmp/supvan-cups
+      SUPVAN_BIN: /tmp/supvan-cups/target/release/supvan-printer-app
+      LW_STRICT: "1"            # a skipped suite counts as a failure
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-flask python3-pil python3-waitress python3-markdown \
+            poppler-utils fonts-dejavu-core fonts-dejavu-extra shellcheck build-essential \
+            pkg-config libdbus-1-dev
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1   # branch "stable", Dec 2026
+        with:
+          toolchain: "1.97.0"     # fixed, so clippy and rustfmt judge the same way every run
+          components: clippy, rustfmt
+
+      - name: supvan-cups with the patches
+        run: |
+          git clone https://github.com/heeen/supvan-cups "$SUPVAN_CLONE"
+          git -C "$SUPVAN_CLONE" checkout -b labelwerk "$SUPVAN_BASE"
+          git -C "$SUPVAN_CLONE" -c user.name=ci -c user.email=ci@localhost am "$GITHUB_WORKSPACE"/patches/0*.patch
+          cd "$SUPVAN_CLONE"
+          cargo build --release --locked
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo fmt --all --check
+
+      - name: Shell scripts
+        run: shellcheck -S warning install.sh tests/run_tests.sh tests/installer_scenarios.sh
+
+      - name: Browser for the UI tests
+        run: |
+          python3 -m pip install --break-system-packages playwright==1.63.0
+          python3 -m playwright install --with-deps chromium
+
+      - name: Installer and unit tests (need root)
+        run: sudo -E env "PATH=$PATH" tests/run_tests.sh installer unit
+
+      - name: Queue, several printers, browser and attack tests
+        run: tests/run_tests.sh queue multi ui attack
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
+        with:
+          name: test-logs
+          path: /tmp/lw-tests.*
+          if-no-files-found: ignore

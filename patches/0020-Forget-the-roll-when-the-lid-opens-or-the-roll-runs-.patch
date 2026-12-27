@@ -1,0 +1,87 @@
+From 33f120c4fe9102e7e7414616050d71afe491e14a Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 25 Dec 2026 17:01:24 +0000
+Subject: [PATCH 20/20] Forget the roll when the lid opens or the roll runs out
+
+status.json kept the last roll read until the next successful roll read. After
+a tagged roll was swapped for one without a tag (whose read gives nothing),
+it went on reporting the old roll - and a client routing prints by roll size
+would send them to the wrong roll. When a status read shows the lid open or
+the roll out or used up, the roll is now dropped until it is read again.
+---
+ crates/supvan-app/src/info.rs | 45 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index 4bd0725..3bc068c 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -126,7 +126,8 @@ fn now() -> u64 {
+ }
+ 
+ /// Record a successful read. Fields the read didn't produce (e.g. the
+-/// material query skipped mid-print) keep their previous value.
++/// material query skipped mid-print) keep their previous value — except the
++/// roll, which is forgotten when the lid is open or the roll is out.
+ pub fn record(
+     printer: &str,
+     status: Option<&PrinterStatus>,
+@@ -141,6 +142,12 @@ pub fn record(
+     entry.mock = mock;
+     if let Some(s) = status {
+         entry.status = Some(StatusInfo::from(s));
++        // Lid open, roll out or used up: another roll may go in, so the
++        // last one's tag no longer says what is loaded. Forgotten until the
++        // next successful roll read (a roll without a tag stays unknown).
++        if material.is_none() && (s.cover_open || s.label_not_installed || s.label_end) {
++            entry.roll = None;
++        }
+     }
+     if let Some(m) = material {
+         entry.roll = Some(RollInfo::from(m));
+@@ -393,6 +400,42 @@ mod tests {
+         assert_eq!(p["online"], false);
+     }
+ 
++    #[test]
++    fn an_opened_lid_forgets_the_roll() {
++        let name = "info_test_lid";
++        let mat = MaterialInfo {
++            width_mm: 40,
++            height_mm: 30,
++            ..Default::default()
++        };
++        record(
++            name,
++            Some(&PrinterStatus::default()),
++            Some(&mat),
++            None,
++            false,
++        );
++        let lid = PrinterStatus {
++            cover_open: true,
++            ..Default::default()
++        };
++        record(name, Some(&lid), None, None, false);
++        let json: serde_json::Value = serde_json::from_str(&to_json()).unwrap();
++        assert!(
++            json["printers"][name]["roll"].is_null(),
++            "another roll may go in"
++        );
++        record(
++            name,
++            Some(&PrinterStatus::default()),
++            Some(&mat),
++            None,
++            false,
++        );
++        let json: serde_json::Value = serde_json::from_str(&to_json()).unwrap();
++        assert_eq!(json["printers"][name]["roll"]["width_mm"], 40);
++    }
++
+     #[test]
+     fn only_status_json_is_served() {
+         assert!(route("GET /status.json HTTP/1.1").is_some());
+-- 
+2.43.0
+

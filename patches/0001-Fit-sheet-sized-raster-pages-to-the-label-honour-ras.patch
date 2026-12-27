@@ -1,0 +1,483 @@
+From 76c08af3694545e18ca4c3cec060c65dddd97714 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 11 Dec 2026 17:42:16 +0000
+Subject: [PATCH 01/20] Fit sheet-sized raster pages to the label; honour
+ raster polarity
+
+Two problems seen printing from the Windows IPP class driver, which
+ignores the advertised label sizes and sends a 1-bit sGray A4 page:
+
+* Polarity: the raster header's colour space was ignored. 1-bit sGray/W
+  uses 0 = ink and 8-bit K uses 255 = ink, so a white page printed solid
+  black. Samples are now inverted where the colour space requires it
+  (SUPVAN_INVERT=1 flips the result for a client that mislabels it).
+
+* Page size: an A4 page was cropped to a 48 mm strip ~297 mm long, which
+  overran the label and stalled on the buffer-drain wait. Pages wider
+  than the printhead are now trimmed to their content and contain-fitted
+  onto the loaded label (SUPVAN_FIT=auto|always|off). Label-sized pages,
+  in either orientation, still print exactly as sent.
+
+SUPVAN_ROTATE=0|90|180|270 turns fitted content before fitting, for
+labels that read along the feed. The loaded roll's size (media-ready)
+is now used for fitting, falling back to the first configured size.
+---
+ crates/supvan-app/src/ipp_job.rs    | 366 ++++++++++++++++++++++++++--
+ crates/supvan-app/src/ipp_server.rs |  20 +-
+ 2 files changed, 353 insertions(+), 33 deletions(-)
+
+diff --git a/crates/supvan-app/src/ipp_job.rs b/crates/supvan-app/src/ipp_job.rs
+index fb86d88..92264c3 100644
+--- a/crates/supvan-app/src/ipp_job.rs
++++ b/crates/supvan-app/src/ipp_job.rs
+@@ -9,6 +9,7 @@ use ipp_printer_app::{
+     JobFailure, JobOptions, PrinterConfig, PrinterHandle, PrinterReason, PrinterRecord,
+     RasterDriver,
+ };
++use print_raster::model::cups::CupsColorSpace;
+ use print_raster::reader::cups::unified::CupsRasterUnifiedReader;
+ use print_raster::reader::{RasterPageReader, RasterReader};
+ use tokio_util::compat::TokioAsyncReadCompatExt;
+@@ -51,7 +52,24 @@ fn job_record(config: &PrinterConfig, darkness: i32) -> PrinterRecord {
+ 
+ /// Run a full CUPS raster document through [`KsJob`]. Runs on the caller's
+ /// tokio runtime (the framework's print worker) — no nested runtime.
+-pub async fn run_cups_raster_job(spec: &JobSpec<'_>, raster: &[u8]) -> Result<(), JobFailure> {
++///
++/// Two client quirks are handled here rather than trusted to the client:
++///
++/// * **Polarity.** The header's colour space says what a sample value means:
++///   `black_1` (K) uses 1 = ink, while 1-bit `sgray`/`W` uses 0 = ink, and
++///   8-bit K is the inverse of 8-bit luminance. [`KsJob`] expects 1 = ink at
++///   1 bpp and luminance at 8 bpp, so other spaces are inverted on the way in.
++/// * **Page size.** A client that ignores the advertised label sizes (the
++///   Windows IPP class driver offers only A4/Letter) sends a whole sheet.
++///   Printed as-is that is a 48 mm strip from the middle of the sheet,
++///   hundreds of millimetres long, which overruns the label and stalls the
++///   job. Such pages are trimmed to their content and contain-fitted onto the
++///   loaded label instead (`SUPVAN_FIT=auto`, the default).
++pub async fn run_cups_raster_job(
++    spec: &JobSpec<'_>,
++    media_size_hmm: [i32; 2],
++    raster: &[u8],
++) -> Result<(), JobFailure> {
+     let dev = open_job_device(&spec.config.device_uri).await?;
+ 
+     let cursor = Cursor::new(raster);
+@@ -79,6 +97,8 @@ pub async fn run_cups_raster_job(spec: &JobSpec<'_>, raster: &[u8]) -> Result<()
+         ),
+     );
+     let handle = PrinterHandle { record: &record };
++    let printhead = spec.config.printhead_width_dots;
++    let (label_w, label_h) = label_dots(media_size_hmm, printhead);
+ 
+     let mut job: Option<KsJob> = None;
+     let mut page_num = 0u32;
+@@ -92,33 +112,82 @@ pub async fn run_cups_raster_job(spec: &JobSpec<'_>, raster: &[u8]) -> Result<()
+         } else {
+             h.num_copies
+         };
+-        let options = JobOptions::from_cups_v1(
+-            h.width,
+-            h.height,
+-            h.bits_per_pixel,
+-            h.bytes_per_line,
+-            copies,
++        let (width, height, bpp, bpl) = (h.width, h.height, h.bits_per_pixel, h.bytes_per_line);
++        let invert = needs_invert(h.color_space, bpp) != *INVERT_OVERRIDE;
++        let fit = should_fit(*FIT_MODE, width, label_w, label_h, printhead);
++        // Rotation is part of fitting a sheet; label-sized pages print as sent.
++        let rotate = if fit { *ROTATE } else { 0 };
++        log::info!(
++            "raster page {page_num}: {width}x{height}, {bpp}bpp, {:?}, invert={invert}, \
++             label={label_w}x{label_h} dots, fit={fit}, rotate={rotate}",
++            h.color_space
+         );
+ 
+-        if job.is_none() {
+-            job = Some(RasterDriver::start_job(&handle, &options, &dev)?);
+-        }
+-
+-        let state = job.as_mut().unwrap();
+-        RasterDriver::start_page(state, &options, page_num, &dev)?;
+-
+-        let bpl = options.bytes_per_line as usize;
+-        let height = options.height as usize;
+-        let mut line = vec![0u8; bpl];
++        let mut line = vec![0u8; bpl as usize];
+         let content = page.content_mut();
+-        for y in 0..height {
+-            futures::AsyncReadExt::read_exact(content, &mut line)
+-                .await
+-                .map_err(|e| JobFailure::other(format!("raster line {y}: {e}")))?;
+-            RasterDriver::write_line(state, &options, y as u32, &line)?;
+-        }
+ 
+-        RasterDriver::end_page(state, &options, page_num, &dev).await?;
++        if fit {
++            // Read the whole page as luminance, trim, rotate, fit onto the
++            // label, print as 8 bpp.
++            let mut luma = vec![0xFFu8; width as usize * height as usize];
++            for y in 0..height as usize {
++                futures::AsyncReadExt::read_exact(content, &mut line)
++                    .await
++                    .map_err(|e| JobFailure::other(format!("raster line {y}: {e}")))?;
++                let row = &mut luma[y * width as usize..(y + 1) * width as usize];
++                line_to_luma(&line, bpp, width, invert, row).ok_or_else(|| {
++                    JobFailure::other(format!("unsupported raster depth {bpp} bpp"))
++                })?;
++            }
++            let img = rotate_luma(trim_to_content(&luma, width, height), rotate);
++            let (mut canvas, lw, lh) = fit_luma(&img, media_size_hmm, printhead);
++            if bpp == 1 {
++                // Bilevel source (text, barcodes): threshold the resampled
++                // edges instead of halftoning them, so they stay crisp.
++                for v in canvas.iter_mut() {
++                    *v = if *v < TRIM_THRESHOLD { 0 } else { 0xFF };
++                }
++            }
++            log::info!(
++                "fit: content {}x{} -> label {lw}x{lh} dots",
++                img.width(),
++                img.height()
++            );
++            let options = JobOptions {
++                width: lw,
++                height: lh,
++                bits_per_pixel: 8,
++                bytes_per_line: lw,
++                copies,
++            };
++            if job.is_none() {
++                job = Some(RasterDriver::start_job(&handle, &options, &dev)?);
++            }
++            let state = job.as_mut().unwrap();
++            RasterDriver::start_page(state, &options, page_num, &dev)?;
++            let w = lw as usize;
++            for y in 0..lh as usize {
++                RasterDriver::write_line(state, &options, y as u32, &canvas[y * w..(y + 1) * w])?;
++            }
++            RasterDriver::end_page(state, &options, page_num, &dev).await?;
++        } else {
++            let options = JobOptions::from_cups_v1(width, height, bpp, bpl, copies);
++            if job.is_none() {
++                job = Some(RasterDriver::start_job(&handle, &options, &dev)?);
++            }
++            let state = job.as_mut().unwrap();
++            RasterDriver::start_page(state, &options, page_num, &dev)?;
++            for y in 0..height as usize {
++                futures::AsyncReadExt::read_exact(content, &mut line)
++                    .await
++                    .map_err(|e| JobFailure::other(format!("raster line {y}: {e}")))?;
++                if invert {
++                    invert_line(&mut line, bpp, width);
++                }
++                RasterDriver::write_line(state, &options, y as u32, &line)?;
++            }
++            RasterDriver::end_page(state, &options, page_num, &dev).await?;
++        }
+         page_num += 1;
+ 
+         page_next = page
+@@ -134,6 +203,173 @@ pub async fn run_cups_raster_job(spec: &JobSpec<'_>, raster: &[u8]) -> Result<()
+     Ok(())
+ }
+ 
++/// `SUPVAN_FIT`: `auto` (default) fits only pages that overrun the label,
++/// `always` fits every page, `off` prints pages as sent.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum FitMode {
++    Auto,
++    Always,
++    Off,
++}
++
++static FIT_MODE: LazyLock<FitMode> = LazyLock::new(|| {
++    crate::env::parsed("SUPVAN_FIT", "auto|always|off", |s| {
++        match s.to_ascii_lowercase().as_str() {
++            "auto" => Some(FitMode::Auto),
++            "always" | "1" | "on" => Some(FitMode::Always),
++            "off" | "0" | "none" => Some(FitMode::Off),
++            _ => None,
++        }
++    })
++    .unwrap_or(FitMode::Auto)
++});
++
++/// `SUPVAN_INVERT=1` flips whatever polarity the header implies — an escape
++/// hatch for a client that labels its colour space wrongly.
++static INVERT_OVERRIDE: LazyLock<bool> = LazyLock::new(|| {
++    crate::env::parsed("SUPVAN_INVERT", "0|1", |s| match s {
++        "1" | "true" | "yes" => Some(true),
++        "0" | "false" | "no" => Some(false),
++        _ => None,
++    })
++    .unwrap_or(false)
++});
++
++/// `SUPVAN_ROTATE`: 0 (default), 90, 180 or 270 degrees clockwise, applied to
++/// a sheet-sized page's content before it is fitted onto the label. For
++/// labels whose reading direction runs along the feed rather than across the
++/// head. Label-sized pages are never rotated: whoever made them chose the
++/// orientation.
++static ROTATE: LazyLock<u16> = LazyLock::new(|| {
++    crate::env::parsed("SUPVAN_ROTATE", "0|90|180|270", |s| {
++        s.parse::<u16>()
++            .ok()
++            .filter(|d| matches!(d, 0 | 90 | 180 | 270))
++    })
++    .unwrap_or(0)
++});
++
++fn rotate_luma(img: image::GrayImage, degrees: u16) -> image::GrayImage {
++    match degrees {
++        90 => image::imageops::rotate90(&img),
++        180 => image::imageops::rotate180(&img),
++        270 => image::imageops::rotate270(&img),
++        _ => img,
++    }
++}
++
++/// Slack before a page counts as wider than the printhead: ~2 mm.
++const FIT_WIDTH_SLACK_DOTS: u32 = 2 * DOTS_PER_MM;
++
++/// Label size in dots (width capped at the printhead).
++fn label_dots(media_size_hmm: [i32; 2], printhead: u32) -> (u32, u32) {
++    let mm = |hmm: i32| hmm.max(0) as u32 / 100;
++    (
++        (mm(media_size_hmm[0]) * DOTS_PER_MM).min(printhead),
++        mm(media_size_hmm[1]) * DOTS_PER_MM,
++    )
++}
++
++/// Whether to trim-and-fit a page. `Auto` fits only pages wider than the
++/// printhead — a whole sheet from a driver that ignored the label sizes.
++/// Length alone never triggers it: a label-sized page in either orientation
++/// (a label app may send it turned for the roll) prints as sent.
++fn should_fit(mode: FitMode, w: u32, label_w: u32, label_h: u32, printhead: u32) -> bool {
++    let label_known = label_w > 0 && label_h > 0;
++    match mode {
++        FitMode::Off => false,
++        FitMode::Always => label_known,
++        FitMode::Auto => label_known && w > printhead + FIT_WIDTH_SLACK_DOTS,
++    }
++}
++
++/// Whether samples in `space` at `bpp` are the inverse of what [`KsJob`]
++/// expects (1 = ink at 1 bpp, luminance at 8 bpp).
++fn needs_invert(space: CupsColorSpace, bpp: u32) -> bool {
++    use CupsColorSpace as C;
++    match bpp {
++        1 => matches!(space, C::Gray | C::sGray),
++        8 => matches!(space, C::Black),
++        _ => false,
++    }
++}
++
++/// Invert a scanline in place, keeping 1 bpp padding bits clear so they never
++/// print as a black edge.
++fn invert_line(line: &mut [u8], bpp: u32, width: u32) {
++    for b in line.iter_mut() {
++        *b = !*b;
++    }
++    if bpp == 1 {
++        let full = (width / 8) as usize;
++        let rem = width % 8;
++        if rem != 0 && full < line.len() {
++            line[full] &= 0xFFu8 << (8 - rem);
++        }
++        let first_pad = full + usize::from(rem != 0);
++        for b in line.iter_mut().skip(first_pad) {
++            *b = 0;
++        }
++    }
++}
++
++/// Decode one scanline to luminance (0 = black, 255 = white) into `out`.
++/// `invert` is the polarity flip from [`needs_invert`] / `SUPVAN_INVERT`.
++fn line_to_luma(line: &[u8], bpp: u32, width: u32, invert: bool, out: &mut [u8]) -> Option<()> {
++    let w = width as usize;
++    match bpp {
++        1 => {
++            // KsJob convention: bit set = ink.
++            for (x, px) in out.iter_mut().enumerate().take(w) {
++                let bit = line.get(x / 8).map(|b| (b >> (7 - x % 8)) & 1).unwrap_or(0);
++                let ink = (bit == 1) != invert;
++                *px = if ink { 0 } else { 0xFF };
++            }
++        }
++        _ => {
++            let gray = supvan_proto::dither::to_gray_line(bpp, line, width)?;
++            for (px, g) in out.iter_mut().zip(gray.iter()) {
++                *px = if invert { 0xFF - g } else { *g };
++            }
++        }
++    }
++    Some(())
++}
++
++/// Luminance below this counts as content when trimming.
++const TRIM_THRESHOLD: u8 = 0x80;
++
++/// Crop a page to the bounding box of its content plus a small white border.
++/// A blank page comes back as a single white pixel (fits as a blank label).
++fn trim_to_content(luma: &[u8], width: u32, height: u32) -> image::GrayImage {
++    let (w, h) = (width as usize, height as usize);
++    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
++    for y in 0..h {
++        let row = &luma[y * w..(y + 1) * w];
++        if let Some(first) = row.iter().position(|&v| v < TRIM_THRESHOLD) {
++            let last = row
++                .iter()
++                .rposition(|&v| v < TRIM_THRESHOLD)
++                .unwrap_or(first);
++            x0 = x0.min(first);
++            x1 = x1.max(last);
++            y0 = y0.min(y);
++            y1 = y;
++        }
++    }
++    if x0 == usize::MAX {
++        return image::GrayImage::from_pixel(1, 1, image::Luma([0xFF]));
++    }
++    // ~1.5% of the content's longer side, at least 4 dots, as breathing room.
++    let pad = (((x1 - x0).max(y1 - y0) as f32 * 0.015) as usize).max(4);
++    let (x0, y0) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
++    let (x1, y1) = ((x1 + pad).min(w - 1), (y1 + pad).min(h - 1));
++    let (cw, ch) = ((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32);
++    image::GrayImage::from_fn(cw, ch, |x, y| {
++        image::Luma([luma[(y0 + y as usize) * w + x0 + x as usize]])
++    })
++}
++
+ /// How far `print-quality` moves darkness either side of the baseline.
+ ///
+ /// Darkness 0–100 maps onto the protocol's 0–15 density, so ~6.7 points is one
+@@ -341,6 +577,88 @@ mod tests {
+     use super::*;
+     use image::{GrayImage, Luma};
+ 
++    #[test]
++    fn rotation_turns_a_wide_line_upright() {
++        let img = GrayImage::from_pixel(40, 10, Luma([0]));
++        assert_eq!(rotate_luma(img.clone(), 90).dimensions(), (10, 40));
++        assert_eq!(rotate_luma(img.clone(), 270).dimensions(), (10, 40));
++        assert_eq!(rotate_luma(img, 180).dimensions(), (40, 10));
++    }
++
++    #[test]
++    fn polarity_follows_colour_space() {
++        use CupsColorSpace as C;
++        assert!(!needs_invert(C::Black, 1), "black_1: 1 = ink already");
++        assert!(needs_invert(C::sGray, 1), "sgray_1: 0 = ink");
++        assert!(needs_invert(C::Gray, 1), "W 1-bit: 0 = ink");
++        assert!(!needs_invert(C::sGray, 8), "sgray_8 is luminance");
++        assert!(needs_invert(C::Black, 8), "black_8: 255 = ink");
++        assert!(!needs_invert(C::sRGB, 24));
++    }
++
++    #[test]
++    fn inverting_1bpp_keeps_padding_white() {
++        // 10 dots wide, 3 bytes per line: 6 pad bits in byte 1, byte 2 all pad.
++        let mut line = vec![0x00, 0x00, 0x00];
++        invert_line(&mut line, 1, 10);
++        assert_eq!(line, vec![0xFF, 0b1100_0000, 0x00]);
++    }
++
++    #[test]
++    fn a4_sized_pages_fit_and_label_sized_pages_do_not() {
++        let (lw, lh) = label_dots([4000, 3000], 384);
++        assert_eq!((lw, lh), (320, 240));
++        assert!(
++            should_fit(FitMode::Auto, 1678, lw, lh, 384),
++            "A4 from Windows"
++        );
++        assert!(!should_fit(FitMode::Auto, 320, lw, lh, 384), "exact label");
++        assert!(
++            !should_fit(FitMode::Auto, 240, lw, lh, 384),
++            "label-sized page turned for the roll (240x320)"
++        );
++        assert!(
++            !should_fit(FitMode::Auto, 384, 384, 640, 384),
++            "50x80 roll, printable width"
++        );
++        assert!(!should_fit(FitMode::Off, 1678, lw, lh, 384));
++        assert!(should_fit(FitMode::Always, 320, lw, lh, 384));
++    }
++
++    #[test]
++    fn white_sgray_1_page_decodes_white_and_trims_to_content() {
++        // sgray_1: all-ones is white. One black dot at (50, 20).
++        let (w, h) = (100u32, 40u32);
++        let bpl = w.div_ceil(8) as usize;
++        let invert = needs_invert(CupsColorSpace::sGray, 1);
++        let mut luma = vec![0u8; (w * h) as usize];
++        for y in 0..h {
++            let mut line = vec![0xFFu8; bpl];
++            if y == 20 {
++                line[50 / 8] &= !(0x80 >> (50 % 8));
++            }
++            let row = &mut luma[(y * w) as usize..((y + 1) * w) as usize];
++            line_to_luma(&line, 1, w, invert, row).unwrap();
++        }
++        assert_eq!(
++            luma.iter().filter(|&&v| v == 0).count(),
++            1,
++            "only the dot is ink"
++        );
++        let img = trim_to_content(&luma, w, h);
++        // 1 dot + 4 dots of padding each side.
++        assert_eq!(img.dimensions(), (9, 9));
++        assert_eq!(img.get_pixel(4, 4)[0], 0);
++    }
++
++    #[test]
++    fn blank_page_trims_to_blank() {
++        let luma = vec![0xFFu8; 64];
++        let img = trim_to_content(&luma, 8, 8);
++        assert_eq!(img.dimensions(), (1, 1));
++        assert_eq!(img.get_pixel(0, 0)[0], 0xFF);
++    }
++
+     /// CUPS marks `cupsPrintQuality` Normal by default and converts it on
+     /// every job, so quality has to nudge the baseline rather than replace it
+     /// — otherwise SUPVAN_DARKNESS and the configured value are unreachable.
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 2f3a5b0..d967f92 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -323,20 +323,22 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+                     copies,
+                     print_quality: ctx.print_quality,
+                 };
++                // The loaded roll's size (from its RFID tag) when known, else the
++                // first configured size, else 40×30 mm (hundredths of a mm).
++                const DEFAULT_MEDIA_SIZE_HMM: [i32; 2] = [4000, 3000];
++                let media_size = registry_print
++                    .read()
++                    .iter()
++                    .find(|p| p.config.name == ctx.printer_name)
++                    .and_then(|p| p.ready_media.as_ref().map(|m| m.size_hmm))
++                    .or_else(|| cfg.media_sizes.first().copied())
++                    .unwrap_or(DEFAULT_MEDIA_SIZE_HMM);
+                 // image/jpeg is decoded in-process (run_jpeg_job); everything else
+                 // is CUPS/PWG raster (CUPS' driverless path already rasterizes).
+                 let result = if ctx.document_format == "image/jpeg" {
+-                    // Fallback when the config carries no media size: 40×30 mm,
+-                    // expressed in hundredths of a millimetre.
+-                    const DEFAULT_MEDIA_SIZE_HMM: [i32; 2] = [4000, 3000];
+-                    let media_size = cfg
+-                        .media_sizes
+-                        .first()
+-                        .copied()
+-                        .unwrap_or(DEFAULT_MEDIA_SIZE_HMM);
+                     crate::ipp_job::run_jpeg_job(&spec, media_size, &raster).await
+                 } else {
+-                    run_cups_raster_job(&spec, &raster).await
++                    run_cups_raster_job(&spec, media_size, &raster).await
+                 };
+                 match result {
+                     Ok(()) => JobOutcome::Completed,
+-- 
+2.43.0
+

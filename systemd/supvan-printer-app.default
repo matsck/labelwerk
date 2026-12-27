@@ -1,0 +1,68 @@
+# Settings for supvan-printer-app (read by its systemd unit).
+# After changing: systemctl restart supvan-printer-app
+
+# Turn sheet-sized pages (Windows' A4) before fitting them onto the label.
+# 0, 90, 180 or 270. Label-sized pages (Labelwerk) are never rotated.
+SUPVAN_ROTATE=0
+
+# Trim-and-fit pages wider than the printhead: auto (default), always, off.
+#SUPVAN_FIT=auto
+
+# Flip black/white if a client mislabels its colour format (0 or 1).
+#SUPVAN_INVERT=0
+
+# Print all labels of a job back to back in one run (1, default) or one
+# printer job per label with a pause in between (0).
+#SUPVAN_CONTINUOUS=1
+
+# After an interruption, skip the labels that already printed (1, default)
+# or start the job over (0).
+#SUPVAN_RESUME=1
+
+# After an open lid or a jam, start the retry with one blank label that
+# pushes the half-printed one out (1, default; 0 = off).
+#SUPVAN_RESUME_FEED=1
+
+# Largest job accepted, in labels (pages x copies).
+#SUPVAN_MAX_LABELS=2000
+
+# Baseline darkness 0-100 for jobs that don't set their own (default 50).
+#SUPVAN_DARKNESS=50
+
+# Who can print through the printer server (IPP, port 8631). Unset: every
+# device on the network (the Windows/macOS print dialog), without a login.
+# Printing from print dialogs is deprecated: Labelwerk's upload replaces it.
+# 127.0.0.1: this machine only (Labelwerk, Home Assistant through it) -
+# the printer is then not announced on the network either.
+# install.sh --printing network|local sets this.
+#SUPVAN_HOST=127.0.0.1
+
+# How often the printer's status is checked, in seconds (default 30). Lower:
+# printing starts sooner after the printer is switched on; more Bluetooth traffic.
+#IPP_PRINTER_APP_POLL_SECS=30
+
+# Printers to leave alone: not paired, not added, and forgotten if they
+# were (comma-separated printer names as in /ipp/print/NAME, Bluetooth
+# names or addresses). Every Supvan printer in range is used otherwise.
+# labelwerk-admin printer remove|add (install.sh --remove-printer|--add-printer) sets this.
+#SUPVAN_IGNORE=
+
+# Host names the printer server answers to, besides IP addresses, names
+# without a dot, .local/.lan/.home.arpa/.internal/.localdomain and this
+# machine's own name (comma-separated). Others get "421 Unknown host name":
+# that stops web pages from reaching it under their own domain. Add a name
+# here if computers reach the printer under a router's name, e.g. labels.fritz.box.
+#SUPVAN_ALLOWED_HOSTS=
+
+# supvan-cups' own page (port 8631) has a form that writes a label size onto
+# blank RFID tags. Off; 1 = on (posts accepted only from that page itself).
+#SUPVAN_MEDIA_FORM=0
+
+# Port of the printer details for Labelwerk, on 127.0.0.1 only (0 = off).
+#SUPVAN_INFO_PORT=8632
+
+# Log what happens per page and label (keep this on: troubleshooting needs it).
+RUST_LOG=info
+
+# Debugging: a copy of every printed page (directory must exist).
+#SUPVAN_DUMP_DIR=/var/lib/supvan-printer-app/dumps

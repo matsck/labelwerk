@@ -1,0 +1,736 @@
+From 33299777f5c045823f3faaa5b7871fdebb5c1b95 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 11 Dec 2026 19:01:47 +0000
+Subject: [PATCH 03/20] Print all labels of a job in one printer run
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Every page (and every copy) was its own printer job: CHECK_DEVICE, wait
+idle, START_PRINT, blocks, wait until printing clears — and only then the
+next label, so multi-label jobs paused between labels. Each page's last
+buffer also carried PrtEnd (end of job).
+
+Both vendor tools print collated copies and multi-page jobs as a single
+run instead (T50PlusPrint.doPrint over SPP, t5080PrintUtils over USB; see
+the khromov/supvan-katasymbol-printer-web-ui port): one START_PRINT, each
+label's buffers with PageSt/PageEnd, PrtEnd only on the very last buffer,
+one completion wait. Do the same:
+
+- PageOptions::continues leaves PrtEnd clear on a page's last buffer;
+  page::full_bleed_run_buffers builds a label for a run.
+- Printer::print_run(labels) compresses each label separately (a block
+  never spans labels), sends them in one job, keeps per-label speed and
+  link capping, and fails the run if the printer drops `printing` between
+  labels instead of streaming into a stopped job. print_buffers is a run
+  of one.
+- KsJob queues finished pages in continuous mode and flush() prints them
+  — all copies, collated — in one run; the raster and JPEG job paths call
+  it before end_job, so a failure still holds the job. end_job flushes as
+  a safety net.
+
+SUPVAN_CONTINUOUS=0 restores one printer job per label.
+
+Tests: PrtEnd placement; run order/ends-once; print_run against a
+scripted SPP printer (one CHECK_DEVICE/START_PRINT, every block) and a
+printer that ends the job early.
+---
+ crates/supvan-app/src/ipp_job.rs   |   6 +-
+ crates/supvan-app/src/job.rs       | 164 ++++++++++++++++-
+ crates/supvan-proto/src/buffer.rs  |  40 ++++-
+ crates/supvan-proto/src/page.rs    |  16 +-
+ crates/supvan-proto/src/printer.rs | 271 ++++++++++++++++++++++++-----
+ 5 files changed, 447 insertions(+), 50 deletions(-)
+
+diff --git a/crates/supvan-app/src/ipp_job.rs b/crates/supvan-app/src/ipp_job.rs
+index 92264c3..bcdb06f 100644
+--- a/crates/supvan-app/src/ipp_job.rs
++++ b/crates/supvan-app/src/ipp_job.rs
+@@ -196,7 +196,10 @@ pub async fn run_cups_raster_job(
+             .map_err(|e| JobFailure::other(format!("cups raster next page: {e}")))?;
+     }
+ 
+-    if let Some(j) = job.take() {
++    if let Some(mut j) = job.take() {
++        // Continuous mode: every page so far was queued; print them now in
++        // one run. An error here holds the job like any print failure.
++        j.flush(&dev).await?;
+         RasterDriver::end_job(j, &dev).await;
+     }
+ 
+@@ -482,6 +485,7 @@ pub async fn run_jpeg_job(
+     }
+     // end_page transfers `options.copies` times internally — do not loop here.
+     RasterDriver::end_page(&mut job, &options, 0, &dev).await?;
++    job.flush(&dev).await?;
+     RasterDriver::end_job(job, &dev).await;
+     Ok(())
+ }
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 38f0051..485567a 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -2,6 +2,7 @@ use std::sync::LazyLock;
+ use std::time::{Duration, Instant};
+ 
+ use ipp_printer_app::{JobFailure, JobOptions, PrinterHandle, PrinterReason, RasterDriver};
++use supvan_proto::bitmap::Canvas;
+ use supvan_proto::buffer::{Density, MAX_DENSITY};
+ use supvan_proto::dither::{DitherMode, Ditherer, to_gray_line};
+ use supvan_proto::error::Error as ProtoError;
+@@ -21,6 +22,28 @@ static DITHER: LazyLock<DitherMode> = LazyLock::new(|| {
+     .unwrap_or_default()
+ });
+ 
++/// `SUPVAN_CONTINUOUS` (default on): print every label of a job — all pages
++/// and copies — back to back in one printer run, the way both vendor tools
++/// do, instead of a full start/stop cycle (and a pause) per label. `0`
++/// restores one printer job per label.
++static CONTINUOUS: LazyLock<bool> = LazyLock::new(|| {
++    crate::env::parsed("SUPVAN_CONTINUOUS", "0|1", |s| {
++        match s.to_ascii_lowercase().as_str() {
++            "1" | "true" | "yes" | "on" => Some(true),
++            "0" | "false" | "no" | "off" => Some(false),
++            _ => None,
++        }
++    })
++    .unwrap_or(true)
++});
++
++/// A finished page waiting for the job's single printer run.
++struct QueuedLabel {
++    canvas: Canvas,
++    copies: u32,
++    dump: JobDump,
++}
++
+ /// Poll cadence and budget while waiting for print completion
+ /// (COMPLETION_POLLS × COMPLETION_POLL_INTERVAL = 30s).
+ const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+@@ -91,6 +114,9 @@ pub struct KsJob {
+     ditherer: Ditherer,
+     /// Scratch line for dithered output, reused across lines.
+     mono: Vec<u8>,
++    /// Pages finished but not yet printed, in continuous mode; sent as one
++    /// run by [`KsJob::flush`].
++    queued: Vec<QueuedLabel>,
+ }
+ 
+ impl KsJob {
+@@ -134,6 +160,7 @@ impl KsJob {
+             pgm_acc: None,
+             ditherer: Ditherer::new(dither, w),
+             mono: vec![0u8; bpl as usize],
++            queued: Vec::new(),
+         }
+     }
+ 
+@@ -150,9 +177,9 @@ impl KsJob {
+         Ok(())
+     }
+ 
+-    /// The page as print buffers, with its dumps written under one sequence
+-    /// number.
+-    fn page_buffers(&mut self, dump: &JobDump) -> Vec<page::PrintBuffer> {
++    /// The page laid across the printhead, with its dumps written under one
++    /// sequence number.
++    fn page_canvas(&mut self, dump: &JobDump) -> Canvas {
+         if let Some(acc) = self.pgm_acc.take() {
+             dump.pgm(&acc);
+         }
+@@ -169,6 +196,13 @@ impl KsJob {
+             self.printhead_width_dots,
+         );
+         dump.printhead_pbm(&canvas, self.printhead_width_dots);
++        canvas
++    }
++
++    /// The page as print buffers, with its dumps written under one sequence
++    /// number.
++    fn page_buffers(&mut self, dump: &JobDump) -> Vec<page::PrintBuffer> {
++        let canvas = self.page_canvas(dump);
+         // IPP carries one print-quality knob, so both trims move together —
+         // the vendor's own behaviour when its packed density fits in a byte.
+         page::full_bleed_buffers(&canvas, Density::uniform(self.density))
+@@ -176,6 +210,12 @@ impl KsJob {
+ 
+     /// Print one copy of the page, or simulate it on the mock.
+     async fn print(dev: &KsDevice, buffers: &[page::PrintBuffer]) -> Result<(), JobFailure> {
++        Self::print_run(dev, &[buffers]).await
++    }
++
++    /// Print labels back to back in one printer run, or simulate it on the
++    /// mock.
++    async fn print_run(dev: &KsDevice, labels: &[&[page::PrintBuffer]]) -> Result<(), JobFailure> {
+         let Some(printer) = dev.printer().await else {
+             // Mock device: simulate the print delay, then check the simulator
+             // for a queued failure. Dumps already happened, so the operator
+@@ -187,7 +227,7 @@ impl KsJob {
+             log::info!("KsJob: mock — dumped, no transfer");
+             return Ok(());
+         };
+-        match printer.print_buffers(buffers).await {
++        match printer.print_run(labels).await {
+             Ok(()) => Ok(()),
+             Err(ProtoError::InvalidResponse(msg)) => {
+                 if let Ok(Some(s)) = printer.query_status().await
+@@ -203,7 +243,27 @@ impl KsJob {
+     }
+ 
+     /// Print the accumulated page `copies` times, then clear it for the next.
++    /// In continuous mode the page is queued instead and printed by
++    /// [`KsJob::flush`] together with the rest of the job.
+     async fn print_page(&mut self, dev: &KsDevice, copies: u32) -> Result<(), JobFailure> {
++        if *CONTINUOUS {
++            log::info!(
++                "KsJob::print_page: {}x{}, {} lines, {copies} copies — queued for one run",
++                self.width,
++                self.height,
++                self.lines_received,
++            );
++            let dump = JobDump::allocate();
++            let canvas = self.page_canvas(&dump);
++            self.queued.push(QueuedLabel {
++                canvas,
++                copies: copies.max(1),
++                dump,
++            });
++            self.raster_data.fill(0);
++            self.lines_received = 0;
++            return Ok(());
++        }
+         let started = Instant::now();
+         log::info!(
+             "KsJob::print_page: {}x{}, {} lines, {copies} copies, mock={}",
+@@ -248,6 +308,72 @@ impl KsJob {
+     }
+ }
+ 
++impl KsJob {
++    /// Print every queued page — all copies, collated — in one printer run.
++    /// Only the very last label ends the job (PrtEnd), so the printer feeds
++    /// them back to back. A no-op when nothing is queued (non-continuous
++    /// mode, or already flushed). Call after the last page, before `end_job`.
++    pub(crate) async fn flush(&mut self, dev: &KsDevice) -> Result<(), JobFailure> {
++        if self.queued.is_empty() {
++            return Ok(());
++        }
++        let started = Instant::now();
++        let density = Density::uniform(self.density);
++        let queued = std::mem::take(&mut self.queued);
++        let mid: Vec<Vec<page::PrintBuffer>> = queued
++            .iter()
++            .map(|q| page::full_bleed_run_buffers(&q.canvas, density, false))
++            .collect();
++        let last_q = queued.len() - 1;
++        let last = page::full_bleed_run_buffers(&queued[last_q].canvas, density, true);
++        let copies: Vec<u32> = queued.iter().map(|q| q.copies).collect();
++        let labels: Vec<&[page::PrintBuffer]> = run_plan(&copies)
++            .into_iter()
++            .map(|(qi, ends)| if ends { &last[..] } else { &mid[qi][..] })
++            .collect();
++        log::info!(
++            "KsJob::flush: {} label(s) from {} page(s) in one run",
++            labels.len(),
++            queued.len()
++        );
++        let outcome = Self::print_run(dev, &labels).await;
++        let elapsed_ms = started.elapsed().as_millis();
++        for q in &queued {
++            q.dump.manifest(&JobManifest {
++                timestamp: unix_timestamp(),
++                width: self.width,
++                height: self.height,
++                bytes_per_line: self.bytes_per_line,
++                density: self.density,
++                printhead_width_dots: self.printhead_width_dots,
++                copies: q.copies,
++                mock: dev.is_mock(),
++                simulated_outcome: match &outcome {
++                    Ok(()) => format!("completed (run of {})", labels.len()),
++                    Err(f) => format!("aborted: {}", f.message),
++                },
++                elapsed_ms,
++            });
++        }
++        outcome
++    }
++}
++
++/// The order labels go out in one run: every copy of page 0, then page 1, …
++/// (the queue already holds the pages in order; copies of one page are
++/// consecutive, as `print_page` loops them). Each entry is
++/// `(page index, ends the run)` — only the very last label ends it.
++fn run_plan(copies: &[u32]) -> Vec<(usize, bool)> {
++    let total: usize = copies.iter().map(|&c| c as usize).sum();
++    let mut out = Vec::with_capacity(total);
++    for (qi, &c) in copies.iter().enumerate() {
++        for _ in 0..c {
++            out.push((qi, out.len() + 1 == total));
++        }
++    }
++    out
++}
++
+ /// Mirror one MSB-first 1 bpp row of `width` dots into `out` (zeroed by the
+ /// caller, at least `ceil(width/8)` bytes): source dot `x` lands at
+ /// `width-1-x`, matching [`Ditherer::line`]. Padding past `width` is ignored.
+@@ -334,7 +460,18 @@ impl RasterDriver for KsJob {
+         self.print_page(dev, options.copies).await
+     }
+ 
+-    async fn end_job(self, dev: &Self::Device) {
++    async fn end_job(mut self, dev: &Self::Device) {
++        // Callers flush explicitly so a failure can hold the job; this only
++        // catches a path that forgot, so queued labels are never dropped.
++        if !self.queued.is_empty() {
++            log::warn!(
++                "KsJob::end_job: {} page(s) still queued — flushing",
++                self.queued.len()
++            );
++            if let Err(f) = self.flush(dev).await {
++                log::error!("KsJob::end_job: late flush failed: {}", f.message);
++            }
++        }
+         for i in 0..COMPLETION_POLLS {
+             tokio::time::sleep(COMPLETION_POLL_INTERVAL).await;
+             let Some(printer) = dev.printer().await else {
+@@ -360,6 +497,23 @@ impl RasterDriver for KsJob {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn run_plan_keeps_page_order_and_ends_once() {
++        assert_eq!(
++            run_plan(&[2, 1, 3]),
++            vec![
++                (0, false),
++                (0, false),
++                (1, false),
++                (2, false),
++                (2, false),
++                (2, true)
++            ]
++        );
++        assert_eq!(run_plan(&[1]), vec![(0, true)]);
++        assert!(run_plan(&[]).is_empty());
++    }
++
+     /// 1 bpp pages must come out mirrored for the printhead, the same as
+     /// dithered contone pages — otherwise 1-bit sources print mirror-imaged.
+     #[test]
+diff --git a/crates/supvan-proto/src/buffer.rs b/crates/supvan-proto/src/buffer.rs
+index b809aec..5b62529 100644
+--- a/crates/supvan-proto/src/buffer.rs
++++ b/crates/supvan-proto/src/buffer.rs
+@@ -151,6 +151,13 @@ pub struct PageOptions {
+     /// ignores the two-colour mode. Unverified: treat output as suspect until
+     /// a label says otherwise.
+     pub save_paper: bool,
++    /// More pages follow in the same print run, so this page's last buffer
++    /// leaves PrtEnd (end of job) clear and carries only PageEnd. Both vendor
++    /// tools print collated copies and multi-page jobs this way — one
++    /// START_PRINT, PrtEnd on the very last buffer — which feeds the labels
++    /// back to back instead of stopping after each one. Default: false, the
++    /// page ends the job.
++    pub continues: bool,
+ }
+ 
+ /// Parameters for building a print buffer.
+@@ -326,7 +333,7 @@ pub(crate) fn split_into_banded_buffers(
+                 start_col as u32 + cols_in_buf as u32,
+                 i == 0,
+                 i == last,
+-                i == last,
++                i == last && !page.continues,
+             );
+             build_print_buffer(&PrintBufferParams {
+                 image_data: img_chunk,
+@@ -334,7 +341,7 @@ pub(crate) fn split_into_banded_buffers(
+                 cols_in_buf: cols_in_buf * planes,
+                 page_st: i == 0,
+                 page_end: i == last,
+-                prt_end: i == last,
++                prt_end: i == last && !page.continues,
+                 margin_top,
+                 margin_bottom,
+                 density,
+@@ -402,6 +409,35 @@ mod tests {
+         assert!(chk > 0);
+     }
+ 
++    /// A page that continues the run ends its page but not the job; the
++    /// default still ends both on the last buffer.
++    #[test]
++    fn continuing_page_leaves_prt_end_clear() {
++        let bpl = 48u8;
++        let cols = 200u16; // two buffers at 48 B/line
++        let data = vec![0u8; cols as usize * bpl as usize];
++        let flags = |page: PageOptions| -> Vec<u8> {
++            split_into_buffers(&data, bpl, cols, 0, 0, Density::uniform(8), page)
++                .iter()
++                .map(|b| b[HDR_PAGE_REG])
++                .collect()
++        };
++        let ends = flags(PageOptions::default());
++        assert!(ends.len() >= 2);
++        assert_eq!(ends[0] & (PAGE_ST | PAGE_END | PRT_END), PAGE_ST);
++        assert_eq!(
++            *ends.last().unwrap() & (PAGE_END | PRT_END),
++            PAGE_END | PRT_END
++        );
++
++        let goes_on = flags(PageOptions {
++            continues: true,
++            ..Default::default()
++        });
++        assert_eq!(*goes_on.last().unwrap() & (PAGE_END | PRT_END), PAGE_END);
++        assert!(goes_on.iter().all(|b| b & PRT_END == 0));
++    }
++
+     #[test]
+     fn test_split_into_buffers() {
+         // 48 bytes/line, total 240 cols, margins 8+8 = 224 image cols
+diff --git a/crates/supvan-proto/src/page.rs b/crates/supvan-proto/src/page.rs
+index 36313b8..df17b7f 100644
+--- a/crates/supvan-proto/src/page.rs
++++ b/crates/supvan-proto/src/page.rs
+@@ -32,6 +32,17 @@ pub fn printhead_canvas(mono: &[u8], width: u32, height: u32, head_dots: u32) ->
+ /// skipped. This is what CUPS hands over (the IPP layer declares zero hard
+ /// margins); skipping the default 8 shifted labels 1 mm and lost 2 mm of tail.
+ pub fn full_bleed_buffers(canvas: &Canvas, density: Density) -> Vec<PrintBuffer> {
++    full_bleed_run_buffers(canvas, density, true)
++}
++
++/// [`full_bleed_buffers`] for one label of a multi-label run: `ends_run`
++/// false leaves PrtEnd clear so the printer keeps going into the next label
++/// (see [`PageOptions::continues`]).
++pub fn full_bleed_run_buffers(
++    canvas: &Canvas,
++    density: Density,
++    ends_run: bool,
++) -> Vec<PrintBuffer> {
+     split_into_buffers(
+         &canvas.data,
+         canvas.bpl,
+@@ -39,7 +50,10 @@ pub fn full_bleed_buffers(canvas: &Canvas, density: Density) -> Vec<PrintBuffer>
+         0,
+         0,
+         density,
+-        PageOptions::default(),
++        PageOptions {
++            continues: !ends_run,
++            ..Default::default()
++        },
+     )
+ }
+ 
+diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
+index 11e6ca9..fdc8eb5 100644
+--- a/crates/supvan-proto/src/printer.rs
++++ b/crates/supvan-proto/src/printer.rs
+@@ -314,8 +314,26 @@ impl Printer {
+     /// Compress a page's print buffers the way this transport's vendor tool
+     /// does, then print them.
+     pub async fn print_buffers(&self, buffers: &[[u8; PRINT_BUF_SIZE]]) -> Result<()> {
+-        let page = compress_buffers(buffers, self.transport.flow().packing())?;
+-        self.print_compressed(&page).await
++        self.print_run(&[buffers]).await
++    }
++
++    /// Print several labels back to back in one job: one CHECK_DEVICE and
++    /// START_PRINT, every label's blocks in order, one completion wait.
++    ///
++    /// This is how both vendor tools print collated copies and multi-page
++    /// jobs (`T50PlusPrint.doPrint` / `t5080PrintUtils`): only the very last
++    /// buffer of the run carries PrtEnd. Build the earlier labels with
++    /// [`PageOptions::continues`](crate::buffer::PageOptions::continues) set,
++    /// or the printer stops after each one and the run turns back into
++    /// separate jobs. Each label is compressed on its own — a block never
++    /// spans two labels — and keeps its own speed.
++    pub async fn print_run(&self, labels: &[&[[u8; PRINT_BUF_SIZE]]]) -> Result<()> {
++        let packing = self.transport.flow().packing();
++        let pages = labels
++            .iter()
++            .map(|buffers| compress_buffers(buffers, packing))
++            .collect::<Result<Vec<_>>>()?;
++        self.print_compressed(&pages).await
+     }
+ 
+     /// The fastest vendor speed at which `timing` can keep every block of the
+@@ -347,9 +365,12 @@ impl Printer {
+ 
+     /// Run one print job — the shared skeleton of Android
+     /// `T50PlusPrint.doPrint()` and Electron `t5080PrintUtils`: CHECK_DEVICE →
+-    /// wait idle → START_PRINT → wait printing → per block, wait for
+-    /// `BufSta == 0` then transfer → wait until printing clears.
+-    async fn print_compressed(&self, page: &CompressedPage) -> Result<()> {
++    /// wait idle → START_PRINT → wait printing → per block of every label,
++    /// wait for `BufSta == 0` then transfer → wait until printing clears.
++    async fn print_compressed(&self, pages: &[CompressedPage]) -> Result<()> {
++        if pages.is_empty() {
++            return Ok(());
++        }
+         if !self.check_device().await? {
+             return Err(Error::InvalidResponse("CHECK_DEVICE failed".into()));
+         }
+@@ -364,45 +385,60 @@ impl Printer {
+         })
+         .await?;
+ 
+-        let mut speed = page.speed;
+-        for (i, block) in page.blocks.iter().enumerate() {
+-            let before = match self
+-                .poll_status(
+-                    "the printer buffer to drain",
+-                    BUFFER_WAIT,
+-                    BUFFER_POLL,
+-                    |s| (!s.buf_full).then(|| s.summary()),
+-                )
+-                .await
+-            {
+-                Ok(summary) => summary,
+-                Err(e) => {
+-                    self.stop_print().await?;
+-                    return Err(e);
++        for (label, page) in pages.iter().enumerate() {
++            if pages.len() > 1 {
++                log::info!("label {}/{} of the run", label + 1, pages.len());
++            }
++            let mut speed = page.speed;
++            for (i, block) in page.blocks.iter().enumerate() {
++                let (before, printing) = match self
++                    .poll_status(
++                        "the printer buffer to drain",
++                        BUFFER_WAIT,
++                        BUFFER_POLL,
++                        |s| (!s.buf_full).then(|| (s.summary(), s.printing)),
++                    )
++                    .await
++                {
++                    Ok(state) => state,
++                    Err(e) => {
++                        self.stop_print().await?;
++                        return Err(e);
++                    }
++                };
++                // Between labels of a run the printing flag must still be up;
++                // if it dropped, the printer ended the job on its own (lid,
++                // media) and more data would only sit in its buffer.
++                if label > 0 && i == 0 && !printing {
++                    return Err(Error::InvalidResponse(format!(
++                        "printer stopped before label {} of {} ({before})",
++                        label + 1,
++                        pages.len()
++                    )));
+                 }
+-            };
+-            let timing = self.send_block_data(&block.data).await?;
+-            // A single-block page is all in before the head starts; only a
+-            // split page can be starved.
+-            if i == 0 && page.blocks.len() > 1 {
+-                let cap = self.link_speed_cap(page, &timing);
+-                if cap < speed {
+-                    log::info!(
+-                        "speed {speed} -> {cap}: link measured at {:?}/KB + {:?} per round trip",
+-                        timing.per_byte * 1024,
+-                        timing.round_trip
+-                    );
+-                    speed = cap;
++                let timing = self.send_block_data(&block.data).await?;
++                // A single-block page is all in before the head starts; only a
++                // split page can be starved.
++                if i == 0 && page.blocks.len() > 1 {
++                    let cap = self.link_speed_cap(page, &timing);
++                    if cap < speed {
++                        log::info!(
++                            "speed {speed} -> {cap}: link measured at {:?}/KB + {:?} per round trip",
++                            timing.per_byte * 1024,
++                            timing.round_trip
++                        );
++                        speed = cap;
++                    }
+                 }
++                log::info!(
++                    "block {}/{}: {} bytes ({} bufs), speed={speed}, before: {before}",
++                    i + 1,
++                    page.blocks.len(),
++                    block.data.len(),
++                    block.source_buffers,
++                );
++                self.commit_block(block.data.len(), speed).await?;
+             }
+-            log::info!(
+-                "block {}/{}: {} bytes ({} bufs), speed={speed}, before: {before}",
+-                i + 1,
+-                page.blocks.len(),
+-                block.data.len(),
+-                block.source_buffers,
+-            );
+-            self.commit_block(block.data.len(), speed).await?;
+         }
+ 
+         // Both vendors call the job done once the printing flag drops.
+@@ -426,6 +462,159 @@ impl Printer {
+ mod tests {
+     use super::*;
+ 
++    mod run {
++        //! `print_run` against a scripted printer: the job skeleton (one
++        //! CHECK_DEVICE/START_PRINT, every block, one completion) over SPP flow.
++        use super::super::*;
++        use crate::cmd::{CMD_CHECK_DEVICE, CMD_INQUIRY_STA, CMD_START_PRINT, CMD_STOP_PRINT};
++        use crate::status::{MaterialInfo, PrinterStatus};
++        use crate::transport::{Flow, Transport};
++        use std::sync::{Arc, Mutex};
++
++        #[derive(Default)]
++        struct State {
++            printing: bool,
++            buf_full: bool,
++            blocks_expected: usize,
++            blocks_seen: usize,
++            checks: usize,
++            starts: usize,
++            stops: usize,
++            /// Simulate the printer ending the job on its own after N blocks.
++            quits_after: Option<usize>,
++        }
++
++        struct Scripted(Arc<Mutex<State>>);
++
++        #[async_trait::async_trait]
++        impl Transport for Scripted {
++            fn flow(&self) -> Flow {
++                Flow::Android
++            }
++            async fn send_cmd(&self, cmd: u8, _param: u16) -> Result<Option<Vec<u8>>> {
++                let mut s = self.0.lock().unwrap();
++                match cmd {
++                    CMD_CHECK_DEVICE => s.checks += 1,
++                    CMD_START_PRINT => {
++                        s.starts += 1;
++                        s.printing = true;
++                    }
++                    CMD_STOP_PRINT => {
++                        s.stops += 1;
++                        s.printing = false;
++                    }
++                    CMD_INQUIRY_STA => {
++                        // The head drains one block per status poll.
++                        s.buf_full = false;
++                        let done = s.blocks_seen >= s.blocks_expected;
++                        let quit = s.quits_after.is_some_and(|n| s.blocks_seen >= n);
++                        if s.printing && (done || quit) {
++                            s.printing = false;
++                        }
++                    }
++                    _ => {}
++                }
++                Ok(Some(vec![cmd]))
++            }
++            async fn send_cmd_two(&self, cmd: u8, _p1: u16, _p2: u16) -> Result<Option<Vec<u8>>> {
++                let mut s = self.0.lock().unwrap();
++                if cmd == CMD_BUF_FULL {
++                    s.blocks_seen += 1;
++                    s.buf_full = true;
++                }
++                Ok(Some(vec![cmd]))
++            }
++            async fn send_bulk_header(&self, _len: u16) -> Result<Option<Vec<u8>>> {
++                Ok(Some(vec![]))
++            }
++            async fn send_bulk_data(&self, _data: &[u8]) -> Result<Option<Vec<u8>>> {
++                Ok(None)
++            }
++            fn parse_status_response(&self, _resp: &[u8]) -> Option<PrinterStatus> {
++                let s = self.0.lock().unwrap();
++                Some(PrinterStatus {
++                    printing: s.printing,
++                    buf_full: s.buf_full,
++                    ..Default::default()
++                })
++            }
++            fn parse_material_response(&self, _resp: &[u8]) -> Option<MaterialInfo> {
++                None
++            }
++            fn validate_response(&self, _resp: &[u8], _cmd: u8) -> bool {
++                true
++            }
++        }
++
++        /// Three 40x30 labels: a band of ink so every label has real data.
++        fn labels() -> Vec<Vec<[u8; PRINT_BUF_SIZE]>> {
++            let (w, h) = (320u32, 240u32);
++            let bpl = w.div_ceil(8) as usize;
++            let mut mono = vec![0u8; bpl * h as usize];
++            for row in 100..140 {
++                mono[row * bpl..(row + 1) * bpl].fill(0xFF);
++            }
++            let canvas = crate::page::printhead_canvas(&mono, w, h, 384);
++            let density = crate::buffer::Density::uniform(8);
++            (0..3)
++                .map(|i| crate::page::full_bleed_run_buffers(&canvas, density, i == 2))
++                .collect()
++        }
++
++        fn printer_for(
++            labels: &[Vec<[u8; PRINT_BUF_SIZE]>],
++            quits_after: Option<usize>,
++        ) -> (Printer, Arc<Mutex<State>>) {
++            let blocks: usize = labels
++                .iter()
++                .map(|b| {
++                    compress_buffers(b, Flow::Android.packing())
++                        .unwrap()
++                        .blocks
++                        .len()
++                })
++                .sum();
++            let state = Arc::new(Mutex::new(State {
++                blocks_expected: blocks,
++                quits_after,
++                ..Default::default()
++            }));
++            (Printer::new(Box::new(Scripted(state.clone()))), state)
++        }
++
++        #[tokio::test]
++        async fn a_run_starts_once_and_sends_every_label() {
++            let labels = labels();
++            let refs: Vec<&[[u8; PRINT_BUF_SIZE]]> = labels.iter().map(|l| &l[..]).collect();
++            let (printer, state) = printer_for(&labels, None);
++            printer.print_run(&refs).await.expect("run prints");
++            let s = state.lock().unwrap();
++            assert_eq!((s.checks, s.starts, s.stops), (1, 1, 0), "one job, no stop");
++            assert_eq!(
++                s.blocks_seen, s.blocks_expected,
++                "every block of every label sent"
++            );
++            assert!(s.blocks_expected >= 3);
++        }
++
++        #[tokio::test]
++        async fn a_printer_that_ends_the_job_early_fails_the_run() {
++            let labels = labels();
++            let refs: Vec<&[[u8; PRINT_BUF_SIZE]]> = labels.iter().map(|l| &l[..]).collect();
++            let first_label_blocks = compress_buffers(&labels[0], Flow::Android.packing())
++                .unwrap()
++                .blocks
++                .len();
++            let (printer, state) = printer_for(&labels, Some(first_label_blocks));
++            let err = printer
++                .print_run(&refs)
++                .await
++                .expect_err("must not keep sending");
++            assert!(err.to_string().contains("stopped before label 2"), "{err}");
++            assert_eq!(state.lock().unwrap().blocks_seen, first_label_blocks);
++        }
++    }
++
+     #[test]
+     fn ble_targets_are_recognised_by_scheme() {
+         assert_eq!(
+-- 
+2.43.0
+

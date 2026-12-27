@@ -1,0 +1,349 @@
+From c380b6ea1c2e8e40b98a65859ab2d4f1f7c2aebb Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Mon, 21 Dec 2026 11:34:35 +0000
+Subject: [PATCH 15/20] Let the mock simulate several printers, each with its
+ own roll
+
+SUPVAN_MOCK_PRINTERS=N (1-8) offers N simulated printers (mock://t50-001...,
+"Supvan Mock", "Supvan Mock 2", ...); SUPVAN_MOCK_ROLLS gives each its roll
+(40x30, 50x80, any WxH, or none for an untagged roll). Each counts down its
+own labels. The first printer keeps the single-printer names, so existing
+setups and tests see no change. Lets tools that drive several printers be
+tested without hardware.
+---
+ crates/supvan-app/src/device.rs         |   6 +-
+ crates/supvan-app/src/ipp_server.rs     |  17 ++-
+ crates/supvan-app/src/job.rs            |   6 +-
+ crates/supvan-app/src/mock.rs           | 140 ++++++++++++++++++++----
+ crates/supvan-app/src/printer_device.rs |  19 +++-
+ 5 files changed, 148 insertions(+), 40 deletions(-)
+
+diff --git a/crates/supvan-app/src/device.rs b/crates/supvan-app/src/device.rs
+index a1d7136..2114567 100644
+--- a/crates/supvan-app/src/device.rs
++++ b/crates/supvan-app/src/device.rs
+@@ -121,7 +121,7 @@ pub async fn open_uri(uri: &str) -> Option<KsDevice> {
+     if let Some(slug) = uri.strip_prefix(SUPVAN_SCHEME) {
+         open_supvan(slug).await
+     } else if uri.starts_with(MOCK_SCHEME) {
+-        open_mock()
++        open_mock(uri)
+     } else {
+         None
+     }
+@@ -130,12 +130,12 @@ pub async fn open_uri(uri: &str) -> Option<KsDevice> {
+ /// The mock device, unless the simulator says the hardware is unplugged —
+ /// then the open fails like real hardware would, so status reports OFFLINE
+ /// and the print path holds the job.
+-fn open_mock() -> Option<KsDevice> {
++fn open_mock(uri: &str) -> Option<KsDevice> {
+     if crate::mock::controller().is_unreachable() {
+         log::info!("mock: device unreachable (SUPVAN_MOCK_UNREACHABLE)");
+         return None;
+     }
+-    Some(KsDevice::mock())
++    Some(KsDevice::mock(crate::mock::index_of(uri)))
+ }
+ 
+ /// Transports discovery found for one `supvan://NAME` printer.
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index e037d57..f7ca738 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -119,12 +119,17 @@ impl DeviceBackend for SupvanDeviceBackend {
+             let family = models::default_family();
+             let driver = &family.driver_name;
+             let device_id = format!("MFG:Supvan;MDL:{};CMD:KASCRIPT;", family.make_and_model);
+-            log::info!("mock discovery: emitted mock://t50-001 (driver={driver})");
+-            return vec![DiscoveredDevice {
+-                info: "Supvan Mock".to_string(),
+-                uri: "mock://t50-001".to_string(),
+-                device_id,
+-            }];
++            return (0..crate::mock::printer_count())
++                .map(|i| {
++                    let (uri, info) = crate::mock::device(i);
++                    log::info!("mock discovery: emitted {uri} (driver={driver})");
++                    DiscoveredDevice {
++                        info,
++                        uri,
++                        device_id: device_id.clone(),
++                    }
++                })
++                .collect();
+         }
+ 
+         // USB reads the printer's serial over RETURN_MAT; BT and BLE take the
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index cbe5975..8b81e74 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -520,7 +520,7 @@ impl KsJob {
+                     let done = (labels.len() as f64 * started.elapsed().as_secs_f64()
+                         / delay.as_secs_f64().max(0.001)) as usize;
+                     let done = done.min(labels.len());
+-                    mock::controller().printed(done);
++                    mock::controller().printed(dev.mock_index(), done);
+                     log::info!(
+                         "KsJob: mock — run canceled after {done} of {} label(s)",
+                         labels.len()
+@@ -531,7 +531,7 @@ impl KsJob {
+             }
+             if let Some(f) = mock::controller().take_print_failure() {
+                 let printed = mock::controller().fail_after().min(labels.len());
+-                mock::controller().printed(printed);
++                mock::controller().printed(dev.mock_index(), printed);
+                 log::info!(
+                     "KsJob: mock — failing after {printed} of {} label(s)",
+                     labels.len()
+@@ -539,7 +539,7 @@ impl KsJob {
+                 return (Err(f), printed);
+             }
+             log::info!("KsJob: mock — dumped, no transfer");
+-            mock::controller().printed(labels.len());
++            mock::controller().printed(dev.mock_index(), labels.len());
+             return (Ok(()), labels.len());
+         };
+         let cancel = self.cancel.clone();
+diff --git a/crates/supvan-app/src/mock.rs b/crates/supvan-app/src/mock.rs
+index ada6293..dd2ecd3 100644
+--- a/crates/supvan-app/src/mock.rs
++++ b/crates/supvan-app/src/mock.rs
+@@ -8,7 +8,9 @@
+ //! | `SUPVAN_MOCK_FAIL` | comma-separated reason tokens; fail the *next* print |
+ //! | `SUPVAN_MOCK_FAIL_REPEAT=1` | re-arm the single-shot fail after consumption |
+ //! | `SUPVAN_MOCK_BATTERY` | `low` or `usb`: the simulated battery flags (printer details only) |
+-//! | `SUPVAN_MOCK_REMAINING` | labels on the simulated roll (default 230); printing counts it down |
++//! | `SUPVAN_MOCK_REMAINING` | labels on each simulated roll (default 230); printing counts it down |
++//! | `SUPVAN_MOCK_PRINTERS` | how many simulated printers to offer (1-8, default 1) |
++//! | `SUPVAN_MOCK_ROLLS` | comma-separated roll per printer: `40x30`, `50x80` (any `WxH` in mm) or `none` for an untagged roll; default `40x30` |
+ //! | `SUPVAN_MOCK_FAIL_AFTER` | the failing run reports this many labels as printed before it broke off (resume testing) |
+ //! | `SUPVAN_MOCK_STICKY` | comma-separated reason tokens for `printer-state-reasons` |
+ //! | `SUPVAN_MOCK_UNREACHABLE=1` | the device can't be opened (simulates powered-off / unplugged): `poll_status` reports OFFLINE and jobs are held |
+@@ -54,16 +56,71 @@ pub struct MockController {
+     unreachable: bool,
+ }
+ 
+-static MOCK_REMAINING: std::sync::LazyLock<std::sync::atomic::AtomicU32> =
++/// The most simulated printers [`printer_count`] allows.
++pub const MAX_PRINTERS: usize = 8;
++
++/// Labels left on each simulated printer's roll.
++static MOCK_REMAINING: std::sync::LazyLock<[std::sync::atomic::AtomicU32; MAX_PRINTERS]> =
+     std::sync::LazyLock::new(|| {
+-        std::sync::atomic::AtomicU32::new(
+-            std::env::var("SUPVAN_MOCK_REMAINING")
+-                .ok()
+-                .and_then(|s| s.parse().ok())
+-                .unwrap_or(230),
+-        )
++        let start = std::env::var("SUPVAN_MOCK_REMAINING")
++            .ok()
++            .and_then(|s| s.parse().ok())
++            .unwrap_or(230);
++        std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(start))
+     });
+ 
++/// How many simulated printers discovery offers (`SUPVAN_MOCK_PRINTERS`).
++pub fn printer_count() -> usize {
++    parse_count(std::env::var("SUPVAN_MOCK_PRINTERS").ok().as_deref())
++}
++
++fn parse_count(v: Option<&str>) -> usize {
++    v.and_then(|s| s.trim().parse::<usize>().ok())
++        .unwrap_or(1)
++        .clamp(1, MAX_PRINTERS)
++}
++
++/// The URI and name of simulated printer `index` (0-based). The first keeps
++/// the single-printer names (`mock://t50-001`, "Supvan Mock").
++pub fn device(index: usize) -> (String, String) {
++    let uri = format!("{}t50-{:03}", crate::device::MOCK_SCHEME, index + 1);
++    let name = if index == 0 {
++        "Supvan Mock".to_string()
++    } else {
++        format!("Supvan Mock {}", index + 1)
++    };
++    (uri, name)
++}
++
++/// Which simulated printer a `mock://t50-NNN` URI names (0 when unclear).
++pub fn index_of(uri: &str) -> usize {
++    uri.strip_prefix(crate::device::MOCK_SCHEME)
++        .and_then(|s| s.strip_prefix("t50-"))
++        .and_then(|n| n.parse::<usize>().ok())
++        .map_or(0, |n| n.saturating_sub(1))
++        .min(MAX_PRINTERS - 1)
++}
++
++/// The roll in simulated printer `index`: `Some((width, height))` in mm, or
++/// `None` for an untagged roll (`SUPVAN_MOCK_ROLLS`).
++fn roll_size(index: usize) -> Option<(u8, u8)> {
++    parse_roll(std::env::var("SUPVAN_MOCK_ROLLS").ok().as_deref(), index)
++}
++
++fn parse_roll(v: Option<&str>, index: usize) -> Option<(u8, u8)> {
++    let Some(entry) = v.and_then(|s| s.split(',').nth(index)).map(str::trim) else {
++        return Some((40, 30));
++    };
++    if entry.eq_ignore_ascii_case("none") {
++        return None;
++    }
++    let (w, h) = entry.split_once(['x', 'X'])?;
++    match (w.trim().parse::<u8>(), h.trim().parse::<u8>()) {
++        (Ok(w), Ok(h)) if w > 0 && h > 0 => Some((w, h)),
++        _ => None,
++    }
++}
++
+ pub fn controller() -> &'static MockController {
+     static C: OnceLock<MockController> = OnceLock::new();
+     C.get_or_init(MockController::from_env)
+@@ -134,20 +191,25 @@ impl MockController {
+         self.delay
+     }
+ 
+-    /// The simulated roll: 40×30 mm with `SUPVAN_MOCK_REMAINING` labels left.
+-    pub fn material(&self) -> supvan_proto::status::MaterialInfo {
+-        supvan_proto::status::MaterialInfo {
++    /// The roll in simulated printer `index` (`SUPVAN_MOCK_ROLLS`, default
++    /// 40×30 mm) with its labels left; `None` for an untagged roll.
++    pub fn material(&self, index: usize) -> Option<supvan_proto::status::MaterialInfo> {
++        let (width_mm, height_mm) = roll_size(index)?;
++        Some(supvan_proto::status::MaterialInfo {
+             // Shaped like a real tag: 7-byte ID and 8-byte code, as hex.
+             uuid: "E0040150A1B2C3".into(),
+             code: "4D4F434B524F4C4C".into(),
+             sn: 30000,
+-            width_mm: 40,
+-            height_mm: 30,
++            width_mm,
++            height_mm,
+             gap_mm: 2,
+             label_type: 1,
+-            remaining: Some(MOCK_REMAINING.load(std::sync::atomic::Ordering::Relaxed)),
++            remaining: Some(
++                MOCK_REMAINING[index.min(MAX_PRINTERS - 1)]
++                    .load(std::sync::atomic::Ordering::Relaxed),
++            ),
+             ..Default::default()
+-        }
++        })
+     }
+ 
+     /// Simulated status registers for the printer details: battery flags from
+@@ -163,18 +225,16 @@ impl MockController {
+         }
+     }
+ 
+-    /// The simulated printer finished `n` labels.
+-    pub fn printed(&self, n: usize) {
++    /// Simulated printer `index` finished `n` labels.
++    pub fn printed(&self, index: usize, n: usize) {
+         // A compare-and-swap loop: `fetch_update` is deprecated in newer
+         // Rust, its successor `try_update` missing in older ones.
+         use std::sync::atomic::Ordering::Relaxed;
+-        let mut left = MOCK_REMAINING.load(Relaxed);
+-        while let Err(now) = MOCK_REMAINING.compare_exchange_weak(
+-            left,
+-            left.saturating_sub(n as u32),
+-            Relaxed,
+-            Relaxed,
+-        ) {
++        let counter = &MOCK_REMAINING[index.min(MAX_PRINTERS - 1)];
++        let mut left = counter.load(Relaxed);
++        while let Err(now) =
++            counter.compare_exchange_weak(left, left.saturating_sub(n as u32), Relaxed, Relaxed)
++        {
+             left = now;
+         }
+     }
+@@ -240,6 +300,38 @@ fn parse_status(s: &str) -> ParsedStatus {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn several_printers() {
++        assert_eq!(parse_count(None), 1);
++        assert_eq!(parse_count(Some("3")), 3);
++        assert_eq!(parse_count(Some("0")), 1);
++        assert_eq!(parse_count(Some("99")), MAX_PRINTERS);
++        assert_eq!(parse_count(Some("two")), 1);
++        assert_eq!(device(0), ("mock://t50-001".into(), "Supvan Mock".into()));
++        assert_eq!(device(1), ("mock://t50-002".into(), "Supvan Mock 2".into()));
++        for i in 0..MAX_PRINTERS {
++            assert_eq!(index_of(&device(i).0), i);
++        }
++        assert_eq!(index_of("mock://t50-999"), MAX_PRINTERS - 1);
++        assert_eq!(index_of("mock://other"), 0);
++    }
++
++    #[test]
++    fn rolls_per_printer() {
++        assert_eq!(parse_roll(None, 0), Some((40, 30)));
++        let v = Some("40x30, 50X80,none,junk,0x5");
++        assert_eq!(parse_roll(v, 0), Some((40, 30)));
++        assert_eq!(parse_roll(v, 1), Some((50, 80)));
++        assert_eq!(parse_roll(v, 2), None);
++        assert_eq!(parse_roll(v, 3), None);
++        assert_eq!(parse_roll(v, 4), None);
++        assert_eq!(
++            parse_roll(v, 5),
++            Some((40, 30)),
++            "unlisted printers get the default"
++        );
++    }
++
+     fn ctrl(
+         fail: Option<&str>,
+         repeat: Option<&str>,
+diff --git a/crates/supvan-app/src/printer_device.rs b/crates/supvan-app/src/printer_device.rs
+index 7b2d5b8..be163a8 100644
+--- a/crates/supvan-app/src/printer_device.rs
++++ b/crates/supvan-app/src/printer_device.rs
+@@ -48,19 +48,30 @@ impl Polled {
+ /// The device a job or status poll talks to: a real printer, or the mock.
+ pub struct KsDevice {
+     printer: Option<SharedPrinter>,
++    /// Which simulated printer this is ([`crate::mock::index_of`]); 0 for real ones.
++    mock_index: usize,
+ }
+ 
+ impl KsDevice {
+     pub fn real(printer: SharedPrinter) -> Self {
+         Self {
+             printer: Some(printer),
++            mock_index: 0,
+         }
+     }
+ 
+     /// A no-connection device driven by the [`crate::mock`] controller.
+-    pub fn mock() -> Self {
+-        log::info!("KsDevice::mock: synthetic mock device");
+-        Self { printer: None }
++    pub fn mock(index: usize) -> Self {
++        log::info!("KsDevice::mock: synthetic mock device {}", index + 1);
++        Self {
++            printer: None,
++            mock_index: index,
++        }
++    }
++
++    /// Which simulated printer this is (0 for a real one).
++    pub fn mock_index(&self) -> usize {
++        self.mock_index
+     }
+ 
+     pub fn is_mock(&self) -> bool {
+@@ -83,7 +94,7 @@ impl KsDevice {
+             return Polled {
+                 reasons: mock.current_reasons(),
+                 status: Some(mock.status()),
+-                material: Some(mock.material()),
++                material: mock.material(self.mock_index),
+                 details: details.then(|| crate::info::DeviceDetails {
+                     name: Some("Mock T50M Pro".into()),
+                     firmware: Some(1),
+-- 
+2.43.0
+

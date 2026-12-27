@@ -1,0 +1,81 @@
+From af20766f3b075e2699ae1d5c7f3033e931b95e97 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Sun, 20 Dec 2026 21:38:06 +0000
+Subject: [PATCH 14/20] Don't announce the printer when it listens on this
+ machine only
+
+With SUPVAN_HOST=127.0.0.1 (or ::1, localhost) nothing on the network can
+reach the printer - only local clients such as Labelwerk - but the
+DNS-SD advert still went out on every interface, so Windows and macOS
+offered a printer they couldn't print to. Advertise only when the listen
+address isn't a loopback one.
+---
+ crates/supvan-app/src/ipp_server.rs | 34 ++++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 280755c..e037d57 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -455,6 +455,13 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+         },
+     );
+ 
++    // Listening on this machine only (SUPVAN_HOST=127.0.0.1): nothing on the
++    // network can reach the printer, so don't announce it there either.
++    let local_only = is_local_only(host);
++    if local_only {
++        log::info!("listening on {host} only: printer not announced on the network");
++    }
++
+     Server::run(ServerOptions {
+         host: host.to_string(),
+         port,
+@@ -465,11 +472,19 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+         state_path,
+         // Advertise the DNS-SD service directly at bind time. No queue UUID to
+         // stamp (we own no queue), so there's nothing to coordinate first.
+-        advertise_mdns: true,
++        advertise_mdns: !local_only,
+     })
+     .await
+ }
+ 
++/// Whether `host` (the listen address) is reachable from this machine only.
++fn is_local_only(host: &str) -> bool {
++    let h = host.trim_start_matches('[').trim_end_matches(']');
++    h.eq_ignore_ascii_case("localhost")
++        || h.parse::<std::net::IpAddr>()
++            .is_ok_and(|ip| ip.is_loopback())
++}
++
+ /// Heat times to write when provisioning, from `SUPVAN_HEAT` as `heat5:heat40`.
+ ///
+ /// The material record carries heat but `RETURN_MAT` never returns it
+@@ -634,6 +649,23 @@ fn prune_stale_supvan(registry: &PrinterRegistry) {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn local_only_listen_addresses() {
++        for h in [
++            "127.0.0.1",
++            "::1",
++            "[::1]",
++            "localhost",
++            "LOCALHOST",
++            "127.0.0.2",
++        ] {
++            assert!(super::is_local_only(h), "{h}");
++        }
++        for h in ["0.0.0.0", "::", "192.168.1.5", "labels.local", ""] {
++            assert!(!super::is_local_only(h), "{h}");
++        }
++    }
++
+     use super::*;
+ 
+     /// The ownership test is the whole safety gate. It has to say yes to blank
+-- 
+2.43.0
+

@@ -1,0 +1,377 @@
+From a1be5a3cb0a207c1bd71832c8908e797086fce86 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 25 Dec 2026 16:36:35 +0000
+Subject: [PATCH 17/20] Keep a job's record until it has ended; tell clients
+ when the service restarted
+
+Resume, skip and lead-in bookkeeping used to be cleared all at once when
+256 jobs had piled up - including the record of a job held right then, which
+would then reprint from its first label, or print labels a client had left
+out. Records now know when their job ended (printed, cancelled, failed):
+only ended ones are dropped (after 10 minutes, oldest first), a job that may
+still be retried keeps its record.
+
+A finished run's count is kept too, so a client asking right after the run
+learns that everything printed; leaving labels out of a job that has ended is
+refused with how many labels it printed (/job/skip: ended, printed).
+
+Job ids start at 1 again on every start of the service, so a client tracking
+a job by id can mistake a new job for an old one. status.json, job.json and
+the /job/skip answer now carry the service's boot id; a client that sees it
+change knows that every job it sent before is gone.
+---
+ crates/supvan-app/src/info.rs       |  25 +++-
+ crates/supvan-app/src/ipp_server.rs |   2 +
+ crates/supvan-app/src/job.rs        | 190 +++++++++++++++++++++++-----
+ 3 files changed, 183 insertions(+), 34 deletions(-)
+
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index 48702b0..d7d7d4b 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -172,7 +172,7 @@ pub fn needs_details(printer: &str) -> bool {
+ 
+ pub fn to_json() -> String {
+     let map = INFO.lock().map(|m| m.clone()).unwrap_or_default();
+-    serde_json::json!({ "printers": map, "time": now() }).to_string()
++    serde_json::json!({ "printers": map, "time": now(), "boot": *crate::logbuf::BOOT }).to_string()
+ }
+ 
+ /// Serve `/status.json` on 127.0.0.1. Never fails the app: a bind error is
+@@ -255,12 +255,20 @@ fn route(request_line: &str) -> Option<String> {
+         // Leave labels out of a job (crate::job::skip_labels).
+         let id = u32::try_from(param("id")?).ok()?;
+         let (from, count) = (param("from")?, param("count")?);
++        let boot = *crate::logbuf::BOOT;
+         return Some(match crate::job::skip_labels(id, from, count) {
+             Ok((done, running)) => serde_json::json!({
+-                "id": id, "ok": true, "printed": done, "running": running
++                "id": id, "ok": true, "printed": done, "running": running, "boot": boot
+             })
+             .to_string(),
+-            Err(why) => serde_json::json!({ "id": id, "ok": false, "error": why }).to_string(),
++            Err(crate::job::Skip::Ended(done)) => serde_json::json!({
++                "id": id, "ok": false, "ended": true, "printed": done, "boot": boot,
++                "error": "the job has already ended"
++            })
++            .to_string(),
++            Err(crate::job::Skip::Refused(why)) => {
++                serde_json::json!({ "id": id, "ok": false, "error": why, "boot": boot }).to_string()
++            }
+         });
+     }
+     if method != "GET" {
+@@ -274,9 +282,16 @@ fn route(request_line: &str) -> Option<String> {
+                 .find_map(|kv| kv.strip_prefix("id="))?
+                 .parse::<u32>()
+                 .ok()?;
++            let state = crate::job::job_state(id);
+             Some(
+-                serde_json::json!({ "id": id, "printed": crate::job::job_progress(id) })
+-                    .to_string(),
++                serde_json::json!({
++                    "id": id,
++                    "printed": state.map(|s| s.0),
++                    "ended": state.map(|s| s.1),
++                    "printed_all": state.map(|s| s.2),
++                    "boot": *crate::logbuf::BOOT,
++                })
++                .to_string(),
+             )
+         }
+         "/log.json" => {
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 9db53b9..3be4cf9 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -436,11 +436,13 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+                 let _printing = PRINTING.lock().await;
+                 if ctx.is_canceled() {
+                     job_done(ctx.id);
++                    crate::job::job_ended(ctx.id, false);
+                     return JobOutcome::Failed(JobFailure::other("canceled"));
+                 }
+                 let outcome = run_one_job(&registry_print, &ctx, raster, copies).await;
+                 if !matches!(outcome, JobOutcome::DeviceUnavailable { .. }) {
+                     job_done(ctx.id);
++                    crate::job::job_ended(ctx.id, matches!(outcome, JobOutcome::Completed));
+                 }
+                 outcome
+             })
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 8b81e74..6acc2cc 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -76,12 +76,15 @@ fn feed_pending(job: u32) -> bool {
+ }
+ 
+ fn set_feed(job: u32, on: bool) {
++    let live = if on { live_jobs() } else { Vec::new() };
+     if let Ok(mut s) = FEED_NEXT.lock() {
+         if on {
+-            if s.len() >= PROGRESS_MAX_JOBS {
+-                s.clear();
++            if s.len() >= PROGRESS_MAX_JOBS && !s.contains(&job) {
++                s.retain(|j| live.contains(j)); // only ended jobs' marks go
++            }
++            if s.len() < PROGRESS_MAX_JOBS || s.contains(&job) {
++                s.insert(job);
+             }
+-            s.insert(job);
+         } else {
+             s.remove(&job);
+         }
+@@ -93,12 +96,62 @@ fn leaves_spoiled_label(reasons: PrinterReason) -> bool {
+     reasons.intersects(PrinterReason::COVER_OPEN | PrinterReason::MEDIA_JAM)
+ }
+ 
+-/// Labels already printed per IPP job id, across the framework's retries of
+-/// a held job. In memory only: a service restart forgets it (and the job then
+-/// restarts from its first label). Bounded so abandoned jobs can't grow it.
+-static PROGRESS: LazyLock<std::sync::Mutex<std::collections::HashMap<u32, usize>>> =
++/// How far an IPP job got, across the framework's retries of a held job. In
++/// memory only: a service restart forgets it (and a client tells by the
++/// changed boot id, `crate::logbuf::BOOT`). `ended` is set when the job
++/// reached its final state (printed, cancelled, failed): such records are
++/// kept a while for clients that ask afterwards (`/job.json`), and only they
++/// are ever dropped — never the record of a job that may still be retried.
++#[derive(Clone, Copy, Debug)]
++struct Record {
++    done: usize,
++    ended: Option<std::time::Instant>,
++    printed_all: bool,
++    seen: std::time::Instant,
++}
++static PROGRESS: LazyLock<std::sync::Mutex<std::collections::HashMap<u32, Record>>> =
+     LazyLock::new(Default::default);
++/// Ended records kept at most (the oldest go first) …
+ const PROGRESS_MAX_JOBS: usize = 256;
++/// … and for this long.
++const ENDED_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
++/// Records of jobs never seen ending (a hard bound; far above the 32 jobs
++/// supvan-cups admits at a time).
++const PROGRESS_MAX_OPEN: usize = 1024;
++
++fn prune(m: &mut std::collections::HashMap<u32, Record>) {
++    m.retain(|_, r| r.ended.is_none_or(|t| t.elapsed() < ENDED_KEEP));
++    let mut ended: Vec<(std::time::Instant, u32)> = m
++        .iter()
++        .filter_map(|(&j, r)| r.ended.map(|t| (t, j)))
++        .collect();
++    if ended.len() > PROGRESS_MAX_JOBS {
++        ended.sort();
++        for (_, j) in &ended[..ended.len() - PROGRESS_MAX_JOBS] {
++            m.remove(j);
++        }
++    }
++    if m.len() > PROGRESS_MAX_OPEN {
++        let mut all: Vec<(std::time::Instant, u32)> = m.iter().map(|(&j, r)| (r.seen, j)).collect();
++        all.sort();
++        for (_, j) in &all[..all.len() - PROGRESS_MAX_OPEN] {
++            m.remove(j);
++        }
++    }
++}
++
++/// Jobs with a record that haven't ended.
++fn live_jobs() -> Vec<u32> {
++    PROGRESS
++        .lock()
++        .map(|m| {
++            m.iter()
++                .filter(|(_, r)| r.ended.is_none())
++                .map(|(&j, _)| j)
++                .collect()
++        })
++        .unwrap_or_default()
++}
+ 
+ /// Queued pages are printed early, as a run of their own, once they hold
+ /// this much canvas memory or this many pages — so a long job can't grow the
+@@ -109,22 +162,52 @@ const CHUNK_PAGES: usize = 500;
+ fn progress_of(job: u32) -> usize {
+     PROGRESS
+         .lock()
+-        .map(|m| m.get(&job).copied().unwrap_or(0))
++        .map(|m| m.get(&job).map_or(0, |r| r.done))
+         .unwrap_or(0)
+ }
+ 
+ fn record_progress(job: u32, labels_done: usize) {
+     if let Ok(mut m) = PROGRESS.lock() {
+-        if m.len() >= PROGRESS_MAX_JOBS && !m.contains_key(&job) {
+-            m.clear(); // only abandoned jobs pile up; losing them just means reprinting
+-        }
+-        m.insert(job, labels_done);
++        let now = std::time::Instant::now();
++        let r = m.entry(job).or_insert(Record {
++            done: 0,
++            ended: None,
++            printed_all: false,
++            seen: now,
++        });
++        r.done = labels_done;
++        r.seen = now;
++        prune(&mut m);
+     }
+ }
+ 
++/// IPP job `job` reached its final state (`printed_all`: it printed
++/// completely). Its record is kept a while for clients, marked ended; what
++/// was left out of it, and a pending lead-in label, are dropped.
++pub(crate) fn job_ended(job: u32, printed_all: bool) {
++    if let Ok(mut m) = PROGRESS.lock() {
++        let now = std::time::Instant::now();
++        let r = m.entry(job).or_insert(Record {
++            done: 0,
++            ended: None,
++            printed_all: false,
++            seen: now,
++        });
++        r.ended.get_or_insert(now);
++        r.printed_all |= printed_all;
++        r.seen = now;
++        prune(&mut m);
++    }
++    if let Ok(mut m) = EXCLUDED.lock() {
++        m.remove(&job);
++    }
++    set_feed(job, false);
++}
++
+ /// Labels a client asked to leave out of a job: `(first, count)` ranges of
+ /// label positions in job order (Labelwerk: the labels of a print that was
+-/// cancelled out of a joined run). Bounded like PROGRESS.
++/// cancelled out of a joined run). Bounded like PROGRESS: only ended jobs'
++/// ranges are ever dropped.
+ type Ranges = std::collections::HashMap<u32, Vec<(usize, usize)>>;
+ static EXCLUDED: LazyLock<std::sync::Mutex<Ranges>> = LazyLock::new(Default::default);
+ const MAX_EXCLUDED_RANGES: usize = 64;
+@@ -152,22 +235,27 @@ fn is_excluded(job: Option<u32>, label: usize) -> bool {
+ /// through the same path as an interruption by the lid: progress from the
+ /// highest counter value, the finished labels skipped, a blank label pushing
+ /// out the half-printed one. Returns (labels known done so far, running).
+-pub(crate) fn skip_labels(
+-    job: u32,
+-    from: usize,
+-    count: usize,
+-) -> Result<(usize, bool), &'static str> {
++/// A job that has already ended is refused with `Skip::Ended` (and how many
++/// labels it printed): nothing can be left out of it any more.
++pub(crate) fn skip_labels(job: u32, from: usize, count: usize) -> Result<(usize, bool), Skip> {
+     if count == 0 || count > 100_000 || from > 10_000_000 {
+-        return Err("bad range");
++        return Err(Skip::Refused("bad range"));
+     }
++    if let Some((done, true, _)) = job_state(job) {
++        return Err(Skip::Ended(done));
++    }
++    let live = live_jobs();
+     {
+-        let mut m = EXCLUDED.lock().map_err(|_| "busy")?;
++        let mut m = EXCLUDED.lock().map_err(|_| Skip::Refused("busy"))?;
+         if m.len() >= PROGRESS_MAX_JOBS && !m.contains_key(&job) {
+-            m.clear();
++            m.retain(|j, _| live.contains(j));
++            if m.len() >= PROGRESS_MAX_JOBS {
++                return Err(Skip::Refused("too many jobs with labels left out"));
++            }
+         }
+         let ranges = m.entry(job).or_default();
+         if ranges.len() >= MAX_EXCLUDED_RANGES {
+-            return Err("too many ranges for this job");
++            return Err(Skip::Refused("too many ranges for this job"));
+         }
+         ranges.push((from, count));
+     }
+@@ -190,13 +278,33 @@ pub(crate) fn skip_labels(
+     Ok((job_progress(job).unwrap_or(0), running))
+ }
+ 
++/// Why labels couldn't be left out of a job.
++#[derive(Debug, PartialEq)]
++pub(crate) enum Skip {
++    /// The job has already ended, with this many labels printed.
++    Ended(usize),
++    Refused(&'static str),
++}
++
+ /// Labels of an IPP job known to have printed, while supvan-cups still
+-/// tracks it (an interrupted or canceled job; a completed one is forgotten).
+-/// Served at `/job.json` so a client can tell how far a canceled run got.
++/// tracks it (for 10 minutes after it ended). Served at `/job.json` so a
++/// client can tell how far a canceled run got.
+ pub(crate) fn job_progress(job: u32) -> Option<usize> {
+-    PROGRESS.lock().ok().and_then(|m| m.get(&job).copied())
++    PROGRESS
++        .lock()
++        .ok()
++        .and_then(|m| m.get(&job).map(|r| r.done))
+ }
+ 
++/// (labels printed, ended, printed completely) of a tracked job.
++pub(crate) fn job_state(job: u32) -> Option<(usize, bool, bool)> {
++    PROGRESS.lock().ok().and_then(|m| {
++        m.get(&job)
++            .map(|r| (r.done, r.ended.is_some(), r.printed_all))
++    })
++}
++
++#[cfg(test)]
+ fn forget_progress(job: u32) {
+     if let Ok(mut m) = PROGRESS.lock() {
+         m.remove(&job);
+@@ -461,10 +569,10 @@ impl KsJob {
+         }
+     }
+ 
+-    /// The job printed completely: drop its resume state.
++    /// The job printed completely: it has ended, nothing is left to resume.
+     pub(crate) fn finish_job(&self) {
+         if let Some(id) = self.job_id {
+-            forget_progress(id);
++            job_ended(id, true);
+         }
+     }
+ 
+@@ -1000,11 +1108,35 @@ mod tests {
+         assert_eq!(progress_of(4_000_001), 3);
+         assert_eq!(progress_of(4_000_002), 7);
+         forget_progress(4_000_001);
+-        assert_eq!(progress_of(4_000_001), 0, "a finished job starts over");
++        assert_eq!(progress_of(4_000_001), 0, "a forgotten job starts over");
++        // A job that is held (not ended) keeps its record however many jobs
++        // end meanwhile: only ended records are dropped.
++        record_progress(4_000_003, 5);
+         for id in 0..(PROGRESS_MAX_JOBS as u32 * 3) {
+             record_progress(5_000_000 + id, 1);
++            job_ended(5_000_000 + id, false);
+         }
+-        assert!(PROGRESS.lock().unwrap().len() <= PROGRESS_MAX_JOBS);
++        assert_eq!(progress_of(4_000_003), 5, "a held job's progress survives");
++        let m = PROGRESS.lock().unwrap();
++        assert!(m.values().filter(|r| r.ended.is_some()).count() <= PROGRESS_MAX_JOBS);
++        assert!(m.len() <= PROGRESS_MAX_OPEN);
++    }
++
++    #[test]
++    fn an_ended_job_keeps_its_count_and_refuses_skips() {
++        record_progress(4_200_001, 4);
++        assert_eq!(skip_labels(4_200_001, 1, 1).map(|r| r.0), Ok(4));
++        job_ended(4_200_001, true);
++        assert_eq!(job_state(4_200_001), Some((4, true, true)));
++        assert_eq!(skip_labels(4_200_001, 2, 1), Err(Skip::Ended(4)));
++        assert!(
++            !is_excluded(Some(4_200_001), 1),
++            "its exclusions are dropped"
++        );
++        assert_eq!(
++            skip_labels(4_200_002, 0, 0),
++            Err(Skip::Refused("bad range"))
++        );
+     }
+ 
+     #[test]
+-- 
+2.43.0
+

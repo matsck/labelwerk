@@ -1,0 +1,557 @@
+From 90f76a21f5521a3ef22d1932c0ba2203f8e9e996 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 11 Dec 2026 20:55:41 +0000
+Subject: [PATCH 06/20] Harden the IPP input paths against malformed and
+ hostile documents
+
+A raster document is untrusted network input, and PWG run-length coding
+lets a 2 MB request describe gigapixel pages. Check every page header
+before allocating for it: depth 1/8/24 bpp, at most 8000x16000 dots and
+40 M pixels, bytes-per-line consistent with the width. Clamp copies to
+999 (copies-supported), cap a job at 2000 labels (SUPVAN_MAX_LABELS),
+and decode JPEGs with size and memory limits.
+
+Queued labels are printed as a run of their own once they reach 32 MB or
+500 pages, so a long job can't grow the queue without bound. Copies of a
+label are compressed once instead of once per copy. Pages of a job may
+differ in size: the page buffers are resized per page.
+
+The framework starts a worker per request at once; jobs now take turns
+on the printer, and beyond 32 unfinished jobs new ones are refused
+instead of piling up documents in memory.
+---
+ crates/supvan-app/src/ipp_job.rs    | 159 +++++++++++++++++++++++++++-
+ crates/supvan-app/src/ipp_server.rs | 136 +++++++++++++++++-------
+ crates/supvan-app/src/job.rs        |  51 ++++++++-
+ crates/supvan-proto/src/printer.rs  |  41 ++++---
+ 4 files changed, 328 insertions(+), 59 deletions(-)
+
+diff --git a/crates/supvan-app/src/ipp_job.rs b/crates/supvan-app/src/ipp_job.rs
+index fc33bdd..fab26f1 100644
+--- a/crates/supvan-app/src/ipp_job.rs
++++ b/crates/supvan-app/src/ipp_job.rs
+@@ -105,6 +105,7 @@ pub async fn run_cups_raster_job(
+ 
+     let mut job: Option<KsJob> = None;
+     let mut page_num = 0u32;
++    let mut labels_total = 0usize;
+ 
+     while let Some(mut page) = page_next {
+         let h = &page.header().v1;
+@@ -114,8 +115,11 @@ pub async fn run_cups_raster_job(
+             1
+         } else {
+             h.num_copies
+-        };
++        }
++        .min(MAX_COPIES);
+         let (width, height, bpp, bpl) = (h.width, h.height, h.bits_per_pixel, h.bytes_per_line);
++        check_page(page_num, width, height, bpp, bpl)?;
++        count_labels(&mut labels_total, copies)?;
+         let bands = density_bands(&page.header().vendor_str, height);
+         let invert = needs_invert(h.color_space, bpp) != *INVERT_OVERRIDE;
+         let fit = should_fit(*FIT_MODE, width, label_w, label_h, printhead);
+@@ -227,6 +231,73 @@ pub async fn run_cups_raster_job(
+     Ok(())
+ }
+ 
++// ---- Input limits -------------------------------------------------------
++//
++// A raster document is untrusted input from anyone on the network, and PWG
++// run-length coding lets a 2 MB request describe gigapixel pages. Every page
++// header is checked against these before anything is allocated for it.
++
++/// Widest page accepted, in dots (A4 at 600 dpi is 4960).
++const MAX_PAGE_WIDTH: u32 = 8000;
++/// Longest page accepted, in dots (2 m at 203 dpi).
++const MAX_PAGE_HEIGHT: u32 = 16000;
++/// Largest page accepted, in pixels (bounds the fit path's luminance copy).
++const MAX_PAGE_PIXELS: u64 = 40_000_000;
++/// Upper bound for copies of one page — the `copies-supported` range.
++pub const MAX_COPIES: u32 = 999;
++/// Labels (pages × copies) one job may print; `SUPVAN_MAX_LABELS` overrides.
++static MAX_LABELS: LazyLock<usize> = LazyLock::new(|| {
++    crate::env::parsed("SUPVAN_MAX_LABELS", "a number of labels", |s| {
++        s.parse::<usize>().ok().filter(|n| *n > 0)
++    })
++    .unwrap_or(2000)
++});
++/// Largest JPEG accepted, per side in pixels, and its decode memory.
++const MAX_JPEG_SIDE: u32 = 12_000;
++const MAX_JPEG_ALLOC: u64 = 192 << 20;
++
++/// Refuse a page header that is malformed or too big, before allocating.
++fn check_page(page: u32, width: u32, height: u32, bpp: u32, bpl: u32) -> Result<(), JobFailure> {
++    let bad = |why: String| Err(JobFailure::other(format!("raster page {page}: {why}")));
++    if !matches!(bpp, 1 | 8 | 24) {
++        return bad(format!(
++            "unsupported depth {bpp} bpp (1, 8 or 24 supported)"
++        ));
++    }
++    if width == 0 || height == 0 {
++        return bad(format!("empty page {width}x{height}"));
++    }
++    if width > MAX_PAGE_WIDTH || height > MAX_PAGE_HEIGHT {
++        return bad(format!(
++            "{width}x{height} dots is larger than the {MAX_PAGE_WIDTH}x{MAX_PAGE_HEIGHT} limit"
++        ));
++    }
++    if u64::from(width) * u64::from(height) > MAX_PAGE_PIXELS {
++        return bad(format!(
++            "{width}x{height} dots is more than {MAX_PAGE_PIXELS} pixels"
++        ));
++    }
++    let needed = (u64::from(width) * u64::from(bpp)).div_ceil(8);
++    if u64::from(bpl) < needed || u64::from(bpl) > needed + 4096 {
++        return bad(format!(
++            "bytes per line {bpl} doesn't fit {width} dots at {bpp} bpp"
++        ));
++    }
++    Ok(())
++}
++
++/// Count a page's labels against the per-job limit.
++fn count_labels(total: &mut usize, copies: u32) -> Result<(), JobFailure> {
++    *total = total.saturating_add(copies as usize);
++    if *total > *MAX_LABELS {
++        return Err(JobFailure::other(format!(
++            "job has more than {} labels (SUPVAN_MAX_LABELS) — refused",
++            *MAX_LABELS
++        )));
++    }
++    Ok(())
++}
++
+ /// Marker for per-strip densities in a page's PWG VendorData.
+ const BANDS_PREFIX: &str = "supvan:density-bands=";
+ /// More strips than this is not a test label, it's a mistake.
+@@ -341,6 +412,27 @@ fn rotate_luma(img: image::GrayImage, degrees: u16) -> image::GrayImage {
+ /// Slack before a page counts as wider than the printhead: ~2 mm.
+ const FIT_WIDTH_SLACK_DOTS: u32 = 2 * DOTS_PER_MM;
+ 
++/// Decode an untrusted JPEG within size and memory limits.
++fn decode_jpeg(jpeg: &[u8]) -> Result<image::GrayImage, JobFailure> {
++    let mut reader = image::ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
++    let mut limits = image::Limits::default();
++    limits.max_image_width = Some(MAX_JPEG_SIDE);
++    limits.max_image_height = Some(MAX_JPEG_SIDE);
++    limits.max_alloc = Some(MAX_JPEG_ALLOC);
++    reader.limits(limits);
++    let img = reader
++        .decode()
++        .map_err(|e| JobFailure::other(format!("jpeg decode: {e}")))?;
++    if u64::from(img.width()) * u64::from(img.height()) > MAX_PAGE_PIXELS {
++        return Err(JobFailure::other(format!(
++            "jpeg: {}x{} is more than {MAX_PAGE_PIXELS} pixels",
++            img.width(),
++            img.height()
++        )));
++    }
++    Ok(img.to_luma8())
++}
++
+ /// Label size in dots (width capped at the printhead).
+ fn label_dots(media_size_hmm: [i32; 2], printhead: u32) -> (u32, u32) {
+     let mm = |hmm: i32| hmm.max(0) as u32 / 100;
+@@ -527,9 +619,7 @@ pub async fn run_jpeg_job(
+     jpeg: &[u8],
+ ) -> Result<(), JobFailure> {
+     let config = spec.config;
+-    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+-        .map_err(|e| JobFailure::other(format!("jpeg decode: {e}")))?
+-        .to_luma8();
++    let img = decode_jpeg(jpeg)?;
+ 
+     let (canvas, label_w, label_h) = fit_luma(&img, media_size_hmm, config.printhead_width_dots);
+     if label_w == 0 || label_h == 0 {
+@@ -551,7 +641,7 @@ pub async fn run_jpeg_job(
+         height: label_h,
+         bits_per_pixel: 8,
+         bytes_per_line: label_w,
+-        copies: spec.copies.max(1),
++        copies: spec.copies.clamp(1, MAX_COPIES),
+     };
+ 
+     let mut job: KsJob = RasterDriver::start_job(&handle, &options, &dev)?;
+@@ -658,6 +748,65 @@ pub fn config_from_family(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn page_headers_are_checked_before_allocating() {
++        assert!(check_page(0, 320, 240, 1, 40).is_ok());
++        assert!(check_page(0, 320, 240, 8, 320).is_ok());
++        assert!(check_page(0, 1678, 2373, 24, 1678 * 3).is_ok());
++        assert!(
++            check_page(0, 320, 240, 1, 44).is_ok(),
++            "padded rows are fine"
++        );
++        for (w, h, bpp, bpl, why) in [
++            (0, 240, 1, 40, "empty"),
++            (320, 0, 1, 40, "empty"),
++            (320, 240, 16, 640, "depth"),
++            (320, 240, 0, 40, "depth"),
++            (320, 240, 1, 39, "short rows"),
++            (320, 240, 1, 1 << 20, "absurd rows"),
++            (u32::MAX, 240, 1, u32::MAX, "huge width"),
++            (320, u32::MAX, 1, 40, "huge height"),
++            (8000, 16000, 8, 8000, "too many pixels"),
++        ] {
++            assert!(
++                check_page(0, w, h, bpp, bpl).is_err(),
++                "{why}: {w}x{h} {bpp}bpp bpl {bpl}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_job_cannot_exceed_the_label_limit() {
++        let mut total = 0;
++        assert!(count_labels(&mut total, MAX_COPIES).is_ok());
++        let mut total = *MAX_LABELS - 1;
++        assert!(count_labels(&mut total, 1).is_ok());
++        assert!(count_labels(&mut total, 1).is_err());
++        let mut total = usize::MAX;
++        assert!(count_labels(&mut total, u32::MAX).is_err(), "no overflow");
++    }
++
++    #[test]
++    fn jpeg_decoding_refuses_junk_and_bombs() {
++        assert!(decode_jpeg(b"not a jpeg").is_err());
++        assert!(decode_jpeg(&[]).is_err());
++        // A tiny valid JPEG decodes.
++        let img = image::GrayImage::from_pixel(16, 8, image::Luma([0x80]));
++        let mut ok = Vec::new();
++        image::DynamicImage::ImageLuma8(img)
++            .write_to(&mut Cursor::new(&mut ok), image::ImageFormat::Jpeg)
++            .unwrap();
++        assert_eq!(decode_jpeg(&ok).unwrap().dimensions(), (16, 8));
++        // Claim 60000x60000 in the frame header: refused before decoding.
++        let mut bomb = ok.clone();
++        let sof = bomb
++            .windows(2)
++            .position(|w| w == [0xFF, 0xC0])
++            .expect("SOF0");
++        bomb[sof + 5..sof + 9].copy_from_slice(&[0xEA, 0x60, 0xEA, 0x60]);
++        assert!(decode_jpeg(&bomb).is_err());
++    }
+     use image::{GrayImage, Luma};
+ 
+     #[test]
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 1aceef1..35588d4 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -43,6 +43,37 @@ impl From<&MaterialInfo> for RollFingerprint {
+ }
+ 
+ /// Last-seen roll per printer name.
++/// One job at a time on the printer. The framework starts a worker per
++/// request at once; without this two jobs could interleave their labels.
++static PRINTING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
++
++/// Jobs that haven't finished yet (waiting, printing or held), by id, with
++/// when they were last seen. Each holds its document (up to 2 MB) in memory,
++/// so new jobs are refused beyond [`MAX_LIVE_JOBS`]. Held jobs come back at
++/// least every 30 s; an entry not seen for [`LIVE_FORGET`] was canceled.
++static LIVE_JOBS: LazyLock<Mutex<HashMap<u32, std::time::Instant>>> =
++    LazyLock::new(Default::default);
++const MAX_LIVE_JOBS: usize = 32;
++const LIVE_FORGET: std::time::Duration = std::time::Duration::from_secs(600);
++
++fn admit_job(id: u32) -> bool {
++    let Ok(mut live) = LIVE_JOBS.lock() else {
++        return true;
++    };
++    live.retain(|_, seen| seen.elapsed() < LIVE_FORGET);
++    if !live.contains_key(&id) && live.len() >= MAX_LIVE_JOBS {
++        return false;
++    }
++    live.insert(id, std::time::Instant::now());
++    true
++}
++
++fn job_done(id: u32) {
++    if let Ok(mut live) = LIVE_JOBS.lock() {
++        live.remove(&id);
++    }
++}
++
+ static ROLLS: LazyLock<Mutex<HashMap<String, RollFingerprint>>> = LazyLock::new(Default::default);
+ 
+ /// The current config of the printer named `name`.
+@@ -295,6 +326,57 @@ impl DeviceBackend for SupvanDeviceBackend {
+     }
+ }
+ 
++/// Print one job attempt: pick the media size, run the raster or JPEG path,
++/// and map the result to an outcome for the framework's retry loop.
++async fn run_one_job(
++    registry_print: &PrinterRegistry,
++    ctx: &JobContext,
++    raster: Arc<[u8]>,
++    copies: u32,
++) -> JobOutcome {
++    let Some(cfg) = config_by_name(registry_print, &ctx.printer_name) else {
++        return JobOutcome::Failed(JobFailure::other(format!(
++            "printer not found: {}",
++            ctx.printer_name
++        )));
++    };
++    let spec = crate::ipp_job::JobSpec {
++        config: &cfg,
++        copies,
++        print_quality: ctx.print_quality,
++        job_id: ctx.id,
++    };
++    // The loaded roll's size (from its RFID tag) when known, else the
++    // first configured size, else 40×30 mm (hundredths of a mm).
++    const DEFAULT_MEDIA_SIZE_HMM: [i32; 2] = [4000, 3000];
++    let media_size = registry_print
++        .read()
++        .iter()
++        .find(|p| p.config.name == ctx.printer_name)
++        .and_then(|p| p.ready_media.as_ref().map(|m| m.size_hmm))
++        .or_else(|| cfg.media_sizes.first().copied())
++        .unwrap_or(DEFAULT_MEDIA_SIZE_HMM);
++    // image/jpeg is decoded in-process (run_jpeg_job); everything else
++    // is CUPS/PWG raster (CUPS' driverless path already rasterizes).
++    let result = if ctx.document_format == "image/jpeg" {
++        crate::ipp_job::run_jpeg_job(&spec, media_size, &raster).await
++    } else {
++        run_cups_raster_job(&spec, media_size, &raster).await
++    };
++    match result {
++        Ok(()) => JobOutcome::Completed,
++        // A clearable physical condition — printer off / BT down, paper
++        // jam, out of labels, cover open — should HOLD the job and let
++        // the framework retry until it's resolved, not drop it (the way
++        // a real printer holds a job through a jam). Anything else is a
++        // permanent failure for this document.
++        Err(f) if f.printer_reasons.is_recoverable() => JobOutcome::DeviceUnavailable {
++            reasons: f.printer_reasons,
++        },
++        Err(f) => JobOutcome::Failed(f),
++    }
++}
++
+ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+     models::load();
+ 
+@@ -312,47 +394,25 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+         move |ctx: JobContext, raster: Arc<[u8]>, copies: u32| -> ipp_printer_app::PrintJobFuture {
+             let registry_print = registry_print.clone();
+             Box::pin(async move {
+-                let Some(cfg) = config_by_name(&registry_print, &ctx.printer_name) else {
++                if !admit_job(ctx.id) {
++                    log::warn!(
++                        "job {}: refused — {MAX_LIVE_JOBS} jobs already waiting",
++                        ctx.id
++                    );
+                     return JobOutcome::Failed(JobFailure::other(format!(
+-                        "printer not found: {}",
+-                        ctx.printer_name
++                        "too many jobs waiting ({MAX_LIVE_JOBS}) — try again later"
+                     )));
+-                };
+-                let spec = crate::ipp_job::JobSpec {
+-                    config: &cfg,
+-                    copies,
+-                    print_quality: ctx.print_quality,
+-                    job_id: ctx.id,
+-                };
+-                // The loaded roll's size (from its RFID tag) when known, else the
+-                // first configured size, else 40×30 mm (hundredths of a mm).
+-                const DEFAULT_MEDIA_SIZE_HMM: [i32; 2] = [4000, 3000];
+-                let media_size = registry_print
+-                    .read()
+-                    .iter()
+-                    .find(|p| p.config.name == ctx.printer_name)
+-                    .and_then(|p| p.ready_media.as_ref().map(|m| m.size_hmm))
+-                    .or_else(|| cfg.media_sizes.first().copied())
+-                    .unwrap_or(DEFAULT_MEDIA_SIZE_HMM);
+-                // image/jpeg is decoded in-process (run_jpeg_job); everything else
+-                // is CUPS/PWG raster (CUPS' driverless path already rasterizes).
+-                let result = if ctx.document_format == "image/jpeg" {
+-                    crate::ipp_job::run_jpeg_job(&spec, media_size, &raster).await
+-                } else {
+-                    run_cups_raster_job(&spec, media_size, &raster).await
+-                };
+-                match result {
+-                    Ok(()) => JobOutcome::Completed,
+-                    // A clearable physical condition — printer off / BT down, paper
+-                    // jam, out of labels, cover open — should HOLD the job and let
+-                    // the framework retry until it's resolved, not drop it (the way
+-                    // a real printer holds a job through a jam). Anything else is a
+-                    // permanent failure for this document.
+-                    Err(f) if f.printer_reasons.is_recoverable() => JobOutcome::DeviceUnavailable {
+-                        reasons: f.printer_reasons,
+-                    },
+-                    Err(f) => JobOutcome::Failed(f),
+                 }
++                let _printing = PRINTING.lock().await;
++                if ctx.is_canceled() {
++                    job_done(ctx.id);
++                    return JobOutcome::Failed(JobFailure::other("canceled"));
++                }
++                let outcome = run_one_job(&registry_print, &ctx, raster, copies).await;
++                if !matches!(outcome, JobOutcome::DeviceUnavailable { .. }) {
++                    job_done(ctx.id);
++                }
++                outcome
+             })
+         },
+     );
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 8ababab..e1cb440 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -58,6 +58,12 @@ static PROGRESS: LazyLock<std::sync::Mutex<std::collections::HashMap<u32, usize>
+     LazyLock::new(Default::default);
+ const PROGRESS_MAX_JOBS: usize = 256;
+ 
++/// Queued pages are printed early, as a run of their own, once they hold
++/// this much canvas memory or this many pages — so a long job can't grow the
++/// queue without bound. Ordinary jobs stay far below both and print as one run.
++const CHUNK_BYTES: usize = 32 << 20;
++const CHUNK_PAGES: usize = 500;
++
+ fn progress_of(job: u32) -> usize {
+     PROGRESS
+         .lock()
+@@ -238,7 +244,7 @@ impl KsJob {
+             width: w,
+             height: h,
+             bytes_per_line: bpl,
+-            raster_data: vec![0u8; (h * bpl) as usize],
++            raster_data: vec![0u8; (u64::from(h) * u64::from(bpl)) as usize],
+             lines_received: 0,
+             density,
+             printhead_width_dots,
+@@ -260,7 +266,7 @@ impl KsJob {
+             )));
+         }
+         let copy_len = line.len().min(self.bytes_per_line as usize);
+-        let offset = (y * self.bytes_per_line) as usize;
++        let offset = y as usize * self.bytes_per_line as usize;
+         self.raster_data[offset..offset + copy_len].copy_from_slice(&line[..copy_len]);
+         self.lines_received += 1;
+         Ok(())
+@@ -397,6 +403,15 @@ impl KsJob {
+             });
+             self.raster_data.fill(0);
+             self.lines_received = 0;
++            let queued_bytes: usize = self.queued.iter().map(|q| q.canvas.data.len()).sum();
++            if queued_bytes >= CHUNK_BYTES || self.queued.len() >= CHUNK_PAGES {
++                log::info!(
++                    "KsJob::print_page: {} page(s), {} KiB queued — printing them as one run now",
++                    self.queued.len(),
++                    queued_bytes / 1024
++                );
++                return self.flush(dev).await;
++            }
+             return Ok(());
+         }
+         let started = Instant::now();
+@@ -584,6 +599,38 @@ impl RasterDriver for KsJob {
+         Ok(ks)
+     }
+ 
++    /// A job's pages needn't share one size: when a page differs from the
++    /// one before, resize the page buffers for it (the queued labels keep
++    /// their own canvases).
++    fn start_page(
++        &mut self,
++        options: &JobOptions,
++        _page: u32,
++        _dev: &Self::Device,
++    ) -> Result<(), JobFailure> {
++        if options.width != self.width || options.height != self.height {
++            log::info!(
++                "KsJob::start_page: page size changes {}x{} -> {}x{}",
++                self.width,
++                self.height,
++                options.width,
++                options.height
++            );
++            let bpl = options.width.div_ceil(8);
++            self.width = options.width;
++            self.height = options.height;
++            self.bytes_per_line = bpl;
++            self.raster_data = vec![0u8; (u64::from(options.height) * u64::from(bpl)) as usize];
++            self.mono = vec![0u8; bpl as usize];
++            self.ditherer = Ditherer::new(*DITHER, options.width);
++            self.lines_received = 0;
++            if self.pgm_acc.is_some() {
++                self.pgm_acc = Some(PgmAccumulator::new(options.width, options.height));
++            }
++        }
++        Ok(())
++    }
++
+     fn write_line(&mut self, options: &JobOptions, y: u32, line: &[u8]) -> Result<(), JobFailure> {
+         // Anything deeper than 1 bpp is a contone raster we have to dither
+         // down to the printhead's 1-bit dots.
+diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
+index 55f7c2c..ce525c1 100644
+--- a/crates/supvan-proto/src/printer.rs
++++ b/crates/supvan-proto/src/printer.rs
+@@ -402,19 +402,32 @@ impl Printer {
+     /// reprints from the start, as before.
+     pub async fn print_run_tracked(&self, labels: &[&[[u8; PRINT_BUF_SIZE]]]) -> RunReport {
+         let packing = self.transport.flow().packing();
+-        let pages = match labels
+-            .iter()
+-            .map(|buffers| compress_buffers(buffers, packing))
+-            .collect::<Result<Vec<_>>>()
+-        {
+-            Ok(p) => p,
+-            Err(e) => {
+-                return RunReport {
+-                    result: Err(e),
+-                    printed: 0,
+-                };
+-            }
+-        };
++        // Copies of a label share their buffers: compress each distinct label
++        // once (LZMA is slow, and 999 copies would hold 999 compressed copies).
++        let mut unique: Vec<CompressedPage> = Vec::new();
++        let mut seen: std::collections::HashMap<(usize, usize), usize> = Default::default();
++        let mut order = Vec::with_capacity(labels.len());
++        for buffers in labels {
++            let key = (buffers.as_ptr() as usize, buffers.len());
++            let idx = match seen.get(&key) {
++                Some(&i) => i,
++                None => match compress_buffers(buffers, packing) {
++                    Ok(c) => {
++                        unique.push(c);
++                        seen.insert(key, unique.len() - 1);
++                        unique.len() - 1
++                    }
++                    Err(e) => {
++                        return RunReport {
++                            result: Err(e),
++                            printed: 0,
++                        };
++                    }
++                },
++            };
++            order.push(idx);
++        }
++        let pages: Vec<&CompressedPage> = order.iter().map(|&i| &unique[i]).collect();
+         let mut start = None;
+         let mut sent = 0usize;
+         let result = self.print_compressed(&pages, &mut start, &mut sent).await;
+@@ -475,7 +488,7 @@ impl Printer {
+     /// wait for `BufSta == 0` then transfer → wait until printing clears.
+     async fn print_compressed(
+         &self,
+-        pages: &[CompressedPage],
++        pages: &[&CompressedPage],
+         start_count: &mut Option<u16>,
+         labels_sent: &mut usize,
+     ) -> Result<()> {
+-- 
+2.43.0
+

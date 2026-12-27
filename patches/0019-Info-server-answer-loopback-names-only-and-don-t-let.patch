@@ -1,0 +1,140 @@
+From b5e7b43a8dbd4ccf883b9e57946f26e55da09955 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 25 Dec 2026 16:59:43 +0000
+Subject: [PATCH 19/20] Info server: answer loopback names only, and don't let
+ idle connections block it
+
+A web page in a browser on the same machine could reach 127.0.0.1:8632 under
+its own domain name (DNS rebinding); requests that name any other host are
+now refused (403). A connection that doesn't send its request within 2 s is
+dropped, and up to 64 are served at once (was 16, held for up to 5 s), so a
+few idle connections can't keep the clients out.
+---
+ crates/supvan-app/src/info.rs | 86 +++++++++++++++++++++++++++++------
+ 1 file changed, 73 insertions(+), 13 deletions(-)
+
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index d7d7d4b..4bd0725 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -190,7 +190,9 @@ pub fn spawn_server(port: u16) {
+             }
+         };
+         log::info!("info: printer details on http://127.0.0.1:{port}/status.json");
+-        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
++        // Every answer is quick; a connection that sends nothing is dropped
++        // after 2 s, so a few idle ones can't block the clients for long.
++        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+         loop {
+             let Ok((mut sock, _)) = listener.accept().await else {
+                 continue;
+@@ -209,22 +211,37 @@ pub fn spawn_server(port: u16) {
+ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+     let mut buf = [0u8; 2048];
+     let mut len = 0;
+-    // Read up to the end of the request head (or the buffer).
+-    while len < buf.len() {
+-        let n = sock.read(&mut buf[len..]).await?;
+-        if n == 0 {
+-            break;
+-        }
+-        len += n;
+-        if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+-            break;
++    // Read up to the end of the request head (or the buffer), within 2 s.
++    let read_head = async {
++        while len < buf.len() {
++            let n = sock.read(&mut buf[len..]).await?;
++            if n == 0 {
++                break;
++            }
++            len += n;
++            if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
++                break;
++            }
+         }
++        Ok::<(), std::io::Error>(())
++    };
++    if tokio::time::timeout(Duration::from_secs(2), read_head)
++        .await
++        .is_err()
++    {
++        return Ok(());
+     }
+     let head = String::from_utf8_lossy(&buf[..len]);
+     let line = head.lines().next().unwrap_or("");
+-    let (status, body) = match route(line) {
+-        Some(json) => ("200 OK", json),
+-        None => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
++    let (status, body) = if !host_is_local(&head) {
++        // A web page in a browser on this machine could reach 127.0.0.1
++        // under its own (rebound) domain name: only loopback names answer.
++        ("403 Forbidden", "{\"error\":\"forbidden\"}".to_string())
++    } else {
++        match route(line) {
++            Some(json) => ("200 OK", json),
++            None => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
++        }
+     };
+     let reply = format!(
+         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+@@ -235,6 +252,34 @@ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+     sock.shutdown().await
+ }
+ 
++/// Whether the request names this machine by a loopback name (or names no
++/// host at all, as plain HTTP/1.0 tools may).
++fn host_is_local(head: &str) -> bool {
++    let Some(host) = head.lines().skip(1).find_map(|l| {
++        let (k, v) = l.split_once(':')?;
++        k.trim()
++            .eq_ignore_ascii_case("host")
++            .then(|| v.trim().to_ascii_lowercase())
++    }) else {
++        return true;
++    };
++    let name = if let Some(rest) = host.strip_prefix('[') {
++        rest.split(']').next().unwrap_or("")
++    } else {
++        host.rsplit_once(':').map_or(host.as_str(), |(h, p)| {
++            if p.chars().all(|c| c.is_ascii_digit()) {
++                h
++            } else {
++                host.as_str()
++            }
++        })
++    };
++    matches!(name, "localhost" | "::1")
++        || name
++            .parse::<std::net::Ipv4Addr>()
++            .is_ok_and(|ip| ip.is_loopback())
++}
++
+ /// `GET /status.json` (or `/`) → the printer details; `GET
+ /// /log.json[?after=N]` → log lines after `N` ([`crate::logbuf`]); `GET
+ /// /job.json?id=N` → labels of IPP job `N` known to have printed (`null` when
+@@ -361,6 +406,21 @@ mod tests {
+         assert!(route("GET /log.json?after=-1 HTTP/1.1").is_none());
+         assert!(route("GET /log.json?after=abc HTTP/1.1").is_none());
+         assert!(route("POST /log.json HTTP/1.1").is_none());
++        assert!(host_is_local(
++            "GET / HTTP/1.1\r\nHost: 127.0.0.1:8632\r\n\r\n"
++        ));
++        assert!(host_is_local("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"));
++        assert!(host_is_local("GET / HTTP/1.1\r\nHost: [::1]:8632\r\n\r\n"));
++        assert!(host_is_local("GET / HTTP/1.0\r\n\r\n"));
++        assert!(!host_is_local(
++            "GET / HTTP/1.1\r\nHost: evil.example:8632\r\n\r\n"
++        ));
++        assert!(!host_is_local(
++            "GET / HTTP/1.1\r\nHost: 127.0.0.1.nip.io\r\n\r\n"
++        ));
++        assert!(!host_is_local(
++            "GET / HTTP/1.1\r\nHost: 192.168.1.5:8632\r\n\r\n"
++        ));
+         assert!(route("GET /job.json?id=7 HTTP/1.1").is_some());
+         assert!(route("GET /job.json HTTP/1.1").is_none());
+         assert!(route("GET /job.json?id=x HTTP/1.1").is_none());
+-- 
+2.43.0
+

@@ -1,0 +1,6 @@
+# Keep Unix line endings in every checkout, also on Windows: install.sh and
+# the other scripts don't run on Debian with Windows line endings.
+* text=auto eol=lf
+# Applied byte for byte by git am.
+*.patch -text
+*.png binary

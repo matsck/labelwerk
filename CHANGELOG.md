@@ -1,0 +1,86 @@
+# Changelog
+
+Version numbers follow [Semantic Versioning](https://semver.org/):
+MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
+and `./install.sh`.
+
+## 1.0.0 (2026-12-27): first public release
+
+### Labelwerk
+
+- **Label designer** in the browser: text, QR codes, images, boxes, lines,
+  counters (`{N}`), templates shared by all devices, with export and import.
+- **PDF and image printing**: several files as one continuous strip, copies
+  per page, label-sized pages printed 1:1, larger pages fitted only after
+  asking.
+- **Print queue**: prints wait while the printer is off and go out by
+  themselves; prints added together go out in one run; cancelling one print of
+  a run leaves the others printing; pictures of each print's labels; Retry and
+  Print again; survives restarts.
+- **Several printers**: per-printer queues in parallel, or one queue shared out
+  by confirmed roll size in runs of a few labels (untested with real printers).
+- **Printer details**: labels left, battery, roll, firmware; a log view of
+  Labelwerk and the printer server.
+- **Access**: a password for browsers (on by default) and keys for programs
+  such as Home Assistant; a headless mode with the API only.
+- **install.sh**: one script for first install, updates and uninstall; looks
+  first, then asks per step; live view of every step.
+- **supvan-cups**: twenty-two patches (`patches/`, MIT) — continuous runs,
+  resuming interrupted jobs, cancelling, leaving labels out of a running job,
+  printer details and log for local tools, several printers, and more.
+
+### Formerly "Label Studio"
+
+Before this release the project was called Label Studio (never published).
+`install.sh` moves an install under the old name over by itself: service,
+data (templates, settings, queue, keys, password), settings file and the
+supvan-cups branch get the new names. What keeps working: keys starting with
+`ls_`, a browser tab that was open during the update, `LABELSTUDIO_*`
+settings, `labelstudio-admin` (an alias), and template files exported before.
+
+### Fixed before release (independent review)
+
+- A print cut off by a printer-server restart could be marked printed when a
+  new job got its old job number; it is now marked interrupted (the server's
+  boot id is checked).
+- Several printers took turns instead of printing at the same time.
+- Cancelling could print twice in three rare cases (during hand-over, with the
+  printer server not answering, just as a run ended); a cancel that can't be
+  done safely is now refused and nothing changes.
+- The shared queue let one long print take every free printer.
+- Retry after a failure sends only the labels not known to have printed.
+- labelwerk-admin and install.sh, running as root, could be made to follow
+  links planted in the data folder; they now act as the folder's owner.
+- A crafted PDF could pass the page-size check and exhaust memory.
+- A damaged access file could lose all keys; queue entries are flushed to disk
+  and damaged ones set aside instead of deleted.
+- The printer details server answers loopback names only.
+
+### Fixed before release (security review)
+
+- Keys made while the login was off (which any device on the network could
+  do) survived switching the login on; they are now marked and revoked then,
+  unless kept on purpose. During a first install the app is closed until the
+  login question is answered.
+- Port 8631 (printing) accepted requests a web page could make a browser
+  send; it now checks the host name, the content type and the origin
+  (patch 21). Its media form, which writes blank RFID tags, is off unless
+  `SUPVAN_MEDIA_FORM=1`.
+- serde_json and tokio updated past their security advisories (patch 22).
+- Accepted, and documented: someone on the network can make Labelwerk
+  restart by sending many large requests (they are read before the login
+  check); they can't get in, and the queue survives.
+- Past the server-wide limit of failed logins, logins are slowed instead of
+  blocked for everyone.
+- install.sh says plainly what the relaxed sandbox allows, no longer imports
+  a printer list from `/tmp`, and takes rustup from Debian's package where
+  there is one; CI actions are pinned to commits.
+
+### Deprecated
+
+- Printing from an operating system's print dialog (port 8631, IPP
+  Everywhere). It still works (tested with Windows), but Labelwerk's upload
+  (Batch print) does the same with the queue, label previews, size checks
+  and the login. New installs leave it off (`--printing local`);
+  `--printing network` switches it on, and existing installs keep their
+  setting.

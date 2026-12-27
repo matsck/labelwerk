@@ -1,0 +1,5 @@
+# Subjects of patches that earlier packages had and this one replaces or
+# dropped. install.sh counts commits with these subjects as its own, so a
+# source tree that has them gets its patch branch rebuilt instead of being
+# treated as someone else's work. One subject per line.
+Feed one label on request; give the mock a real-looking roll tag

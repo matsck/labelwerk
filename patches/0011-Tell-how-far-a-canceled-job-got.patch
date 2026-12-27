@@ -1,0 +1,123 @@
+From c037ed6a100f521765ea9d2dbe78362272d46142 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Sun, 20 Dec 2026 10:31:21 +0000
+Subject: [PATCH 11/20] Tell how far a canceled job got
+
+A client that sends several prints as one job (Labelwerk joins
+waiting prints into one continuous run) needs to know, when one of them
+is canceled, which labels of the run came out - to count the prints
+before it as printed and continue the rest.
+
+The labels printed per job (kept for resuming) are now recorded whether
+or not SUPVAN_RESUME is on (it still decides whether a retry skips them)
+and served at http://127.0.0.1:$SUPVAN_INFO_PORT/job.json?id=N as
+{"id": N, "printed": labels or null}. A completed job is forgotten.
+
+A canceled mock run reports the labels as if they came out evenly over
+its simulated duration.
+---
+ crates/supvan-app/src/info.rs | 19 +++++++++++++++++--
+ crates/supvan-app/src/job.rs  | 28 +++++++++++++++++++++++-----
+ 2 files changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index 05eee44..e650f1c 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -236,8 +236,9 @@ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+ }
+ 
+ /// `GET /status.json` (or `/`) → the printer details; `GET
+-/// /log.json[?after=N]` → log lines after `N` ([`crate::logbuf`]);
+-/// anything else → `None`.
++/// /log.json[?after=N]` → log lines after `N` ([`crate::logbuf`]); `GET
++/// /job.json?id=N` → labels of IPP job `N` known to have printed (`null` when
++/// supvan-cups no longer tracks it); anything else → `None`.
+ fn route(request_line: &str) -> Option<String> {
+     let mut parts = request_line.split_whitespace();
+     let (method, target) = (parts.next()?, parts.next()?);
+@@ -247,6 +248,17 @@ fn route(request_line: &str) -> Option<String> {
+     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+     match path {
+         "/" | "/status.json" => Some(to_json()),
++        "/job.json" => {
++            let id = query
++                .split('&')
++                .find_map(|kv| kv.strip_prefix("id="))?
++                .parse::<u32>()
++                .ok()?;
++            Some(
++                serde_json::json!({ "id": id, "printed": crate::job::job_progress(id) })
++                    .to_string(),
++            )
++        }
+         "/log.json" => {
+             let after = query
+                 .split('&')
+@@ -314,5 +326,8 @@ mod tests {
+         assert!(route("GET /log.json?after=-1 HTTP/1.1").is_none());
+         assert!(route("GET /log.json?after=abc HTTP/1.1").is_none());
+         assert!(route("POST /log.json HTTP/1.1").is_none());
++        assert!(route("GET /job.json?id=7 HTTP/1.1").is_some());
++        assert!(route("GET /job.json HTTP/1.1").is_none());
++        assert!(route("GET /job.json?id=x HTTP/1.1").is_none());
+     }
+ }
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 6bc553d..425276e 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -122,6 +122,13 @@ fn record_progress(job: u32, labels_done: usize) {
+     }
+ }
+ 
++/// Labels of an IPP job known to have printed, while supvan-cups still
++/// tracks it (an interrupted or canceled job; a completed one is forgotten).
++/// Served at `/job.json` so a client can tell how far a canceled run got.
++pub(crate) fn job_progress(job: u32) -> Option<usize> {
++    PROGRESS.lock().ok().and_then(|m| m.get(&job).copied())
++}
++
+ fn forget_progress(job: u32) {
+     if let Ok(mut m) = PROGRESS.lock() {
+         m.remove(&job);
+@@ -384,8 +391,10 @@ impl KsJob {
+         }
+     }
+ 
++    /// Remember how far the job got. Always kept (clients ask for it after
++    /// a cancel); only used to skip labels on a retry when SUPVAN_RESUME is on.
+     fn note_progress(&self, labels_done: usize) {
+-        if let (Some(id), true) = (self.job_id, *RESUME_ON) {
++        if let Some(id) = self.job_id {
+             record_progress(id, labels_done);
+         }
+     }
+@@ -422,11 +431,20 @@ impl KsJob {
+             // Mock device: simulate the print delay, then check the simulator
+             // for a queued failure. Dumps already happened, so the operator
+             // can still inspect the output even on a simulated abort.
+-            let until = Instant::now() + mock::controller().delay();
+-            while Instant::now() < until {
++            let started = Instant::now();
++            let delay = mock::controller().delay();
++            while started.elapsed() < delay {
+                 if self.is_canceled() {
+-                    log::info!("KsJob: mock — run canceled");
+-                    return (Err(JobFailure::other("canceled")), 0);
++                    // As if the labels came out evenly over the run.
++                    let done = (labels.len() as f64 * started.elapsed().as_secs_f64()
++                        / delay.as_secs_f64().max(0.001)) as usize;
++                    let done = done.min(labels.len());
++                    mock::controller().printed(done);
++                    log::info!(
++                        "KsJob: mock — run canceled after {done} of {} label(s)",
++                        labels.len()
++                    );
++                    return (Err(JobFailure::other("canceled")), done);
+                 }
+                 tokio::time::sleep(Duration::from_millis(50)).await;
+             }
+-- 
+2.43.0
+

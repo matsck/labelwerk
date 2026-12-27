@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Labelwerk authors
+"""labelwerk-admin - manage access and printers of Labelwerk, from the terminal.
+
+  labelwerk-admin status              login on/off, password set, keys, devices
+  labelwerk-admin login on|off        require the password in browsers, or not
+  labelwerk-admin password            set the login password (asks twice)
+  labelwerk-admin password --generate set a random one and print it once
+  labelwerk-admin key list
+  labelwerk-admin key create NAME     print a new key once (e.g. for Home Assistant)
+  labelwerk-admin key revoke ID|NAME
+  labelwerk-admin key app             (re-)enroll the passwordless-access key
+                                        (lets browsers in while login is off)
+  labelwerk-admin devices             logged-in browsers
+  labelwerk-admin devices --sign-out  sign every browser out
+  labelwerk-admin setup [--login on|off] [--password-stdin | --generate-password]
+                                        what install.sh runs: passwordless-access key, login, password
+  labelwerk-admin printer list        the printers, their names and roll sizes
+  labelwerk-admin printer rename NAME "Office"   a friendly name ("" = the default)
+  labelwerk-admin printer add [NAME]  look for printers again (turn them on near the server first);
+                                        NAME: take a removed printer back
+  labelwerk-admin printer remove NAME stop using a printer: the printer server leaves it alone
+                                        (ignore list) and forgets it; restarts the printer server
+
+Changes take effect at once; the running service notices them. Runs as root
+(the data folder is the service's). --state DIR uses another data folder.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+sys.path.insert(0, str(HERE.parent / "app"))
+import auth  # noqa: E402
+import printers as printerbook  # noqa: E402
+
+SUPVAN_ENV = "/etc/default/supvan-printer-app"
+def env(name: str, default: str = "") -> str:
+    """LABELWERK_<name>, else LABELSTUDIO_<name> (the name before the rename)."""
+    v = os.environ.get("LABELWERK_" + name)
+    return v if v is not None else os.environ.get("LABELSTUDIO_" + name, default)
+
+
+SUPVAN_URL = env("SUPVAN_URL", "http://localhost:8631").rstrip("/")
+SUPVAN_INFO = env("SUPVAN_INFO_URL", "http://127.0.0.1:8632/status.json")
+
+
+def supvan_printers() -> tuple[list[str], dict]:
+    """(names, details by name) from the running printer server; empty when
+    it isn't running."""
+    import json, re, urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    names, info = [], {}
+    try:
+        with opener.open(SUPVAN_URL + "/", timeout=3) as r:
+            page = r.read(512 * 1024).decode("utf-8", "replace")
+        for n in re.findall(r"/ipp/print/([a-z0-9_]{1,64})\b", page):
+            if n not in names:
+                names.append(n)
+    except OSError:
+        pass
+    try:
+        with opener.open(SUPVAN_INFO, timeout=3) as r:
+            data = json.loads(r.read(256 * 1024))
+        info = data.get("printers") if isinstance(data, dict) and isinstance(data.get("printers"), dict) else {}
+    except (OSError, ValueError):
+        pass
+    return names, info
+
+
+def read_ignore(env: Path) -> list[str]:
+    try:
+        lines = env.read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    for line in lines:
+        if line.strip().startswith("SUPVAN_IGNORE="):
+            value = line.split("=", 1)[1].strip().strip('"').strip("'")
+            return [v.strip() for v in value.split(",") if v.strip()]
+    return []
+
+
+def write_ignore(env: Path, names: list[str]) -> None:
+    """Set SUPVAN_IGNORE in the printer server's settings file, keeping
+    every other line; written atomically."""
+    try:
+        lines = env.read_text().splitlines()
+    except FileNotFoundError:
+        lines = []
+    new = f"SUPVAN_IGNORE={','.join(names)}"
+    out, done = [], False
+    for line in lines:
+        if line.strip().startswith(("SUPVAN_IGNORE=", "#SUPVAN_IGNORE=")) and not done:
+            if names:
+                out.append(new)
+            done = True
+            continue
+        if line.strip().startswith("SUPVAN_IGNORE="):
+            continue
+        out.append(line)
+    if names and not done:
+        out += ["# Printers the printer server leaves alone (labelwerk-admin printer remove/add).", new]
+    tmp = env.with_name(env.name + ".tmp")
+    tmp.write_text("\n".join(out) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, env)
+
+
+def restart_supvan(no_restart: bool) -> None:
+    if no_restart:
+        print("Restart the printer server for this to take effect: systemctl restart supvan-printer-app")
+        return
+    import subprocess
+    r = subprocess.run(["systemctl", "restart", "supvan-printer-app"], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("Couldn't restart the printer server: " + (r.stderr.strip() or "systemctl failed"))
+    print("Printer server restarted.")
+
+
+def enter_state(state: Path) -> Path:
+    """Work in the data folder as the folder's owner (the web app's service
+    user), never as root: whatever is in that folder — maybe planted by a
+    compromised web app, such as a link to a system file — is then opened
+    with the service's rights only. The folder is entered as root first
+    (systemd keeps it under /var/lib/private, which only root may pass), then
+    root is given up; returns the path to use from then on."""
+    if os.geteuid() != 0:
+        return state
+    try:
+        st = os.stat(state)
+    except FileNotFoundError:
+        return state          # created by this command; root's until the service first starts
+    if st.st_uid == 0:
+        return state
+    os.chdir(state)
+    os.setgroups([])
+    os.setgid(st.st_gid)
+    os.setuid(st.st_uid)
+    return Path(".")
+
+
+def as_owner(state: Path, fn) -> None:
+    """Run fn(state) as the data folder's owner, in a child process, while
+    this one stays root (for the printer server's settings and restart)."""
+    if os.geteuid() != 0:
+        fn(state)
+        return
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            fn(enter_state(state))
+            code = 0
+        except BaseException as e:   # noqa: BLE001 - report, then leave the child
+            print(f"Couldn't update {state}: {e}", file=sys.stderr)
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    if status:
+        sys.exit(1)
+
+
+def confirm(question: str, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        sys.exit(question + " - add --yes to go ahead without asking.")
+    return input(question + " [y/N] ").strip().lower() in ("y", "yes")
+
+
+def when(ts) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "never"
+
+
+def ask_password() -> str:
+    for _ in range(3):
+        a = getpass.getpass("New password: ")
+        b = getpass.getpass("Again: ")
+        if a != b:
+            print("The two don't match.", file=sys.stderr)
+            continue
+        try:
+            return auth.check_password_strength(a)
+        except auth.AuthError as e:
+            print(e, file=sys.stderr)
+    sys.exit("No password set.")
+
+
+def generated() -> str:
+    # Four groups of five letters/digits: easy to type on a phone.
+    import secrets
+    alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+    return "-".join("".join(secrets.choice(alphabet) for _ in range(5)) for _ in range(4))
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="labelwerk-admin", description=__doc__.split("\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog=__doc__.split("\n\n", 1)[1].split("\n\n")[0])
+    p.add_argument("--state", default=env("STATE", "/var/lib/labelwerk"),
+                   help="data folder (default /var/lib/labelwerk)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("status")
+    st.add_argument("--short", action="store_true", help="one machine-readable line")
+    lg = sub.add_parser("login")
+    lg.add_argument("state_", choices=["on", "off"], metavar="on|off")
+    kk = lg.add_mutually_exclusive_group()
+    kk.add_argument("--keep-keys", action="store_true",
+                    help="keep keys that were made while the login was off (default: ask, or revoke them)")
+    kk.add_argument("--revoke-keys", action="store_true", help="revoke them without asking")
+    pw = sub.add_parser("password")
+    pw.add_argument("--generate", action="store_true")
+    pw.add_argument("--stdin", action="store_true", help="read it from standard input")
+    ky = sub.add_parser("key")
+    ky.add_argument("action", choices=["list", "create", "revoke", "app"])
+    ky.add_argument("name", nargs="?")
+    dv = sub.add_parser("devices")
+    dv.add_argument("--sign-out", action="store_true")
+    su = sub.add_parser("setup")
+    su.add_argument("--login", choices=["on", "off"], default=None)
+    g = su.add_mutually_exclusive_group()
+    g.add_argument("--password-stdin", action="store_true")
+    g.add_argument("--generate-password", action="store_true")
+    pr = sub.add_parser("printer")
+    pr.add_argument("action", choices=["list", "rename", "add", "remove"])
+    pr.add_argument("name", nargs="?")
+    pr.add_argument("label", nargs="?")
+    pr.add_argument("--yes", "-y", action="store_true", help="don't ask before restarting the printer server")
+    pr.add_argument("--no-restart", action="store_true", help="change the settings, restart later")
+    pr.add_argument("--supvan-env", default=SUPVAN_ENV, help=argparse.SUPPRESS)
+    pr.add_argument("--wait", type=int, default=60, help=argparse.SUPPRESS)
+    a = p.parse_args(argv)
+
+    state = Path(os.path.realpath(a.state))
+    needs_root = a.cmd == "printer" and a.action in ("add", "remove")
+    if not needs_root:
+        state = enter_state(state)
+    store = auth.Store(state)
+    try:
+        if a.cmd == "status":
+            d = store.current()
+            app_key = any(k["kind"] == "app" for k in d["keys"])
+            if a.short:
+                print(f"configured={'yes' if store.exists() else 'no'} login={'on' if d['login'] else 'off'} "
+                      f"password={'yes' if d['password'] else 'no'} appkey={'yes' if app_key else 'no'} "
+                      f"keys={sum(k['kind'] == 'client' for k in d['keys'])} devices={len(d['sessions'])} "
+                      f"openkeys={sum(bool(k.get('without_login')) for k in d['keys'])}")
+                return 0
+            if not store.exists():
+                print(f"Not set up yet ({store.path}). Run: labelwerk-admin setup")
+                return 1
+            print(f"Login:    {'on - browsers need the password' if d['login'] else 'off - browsers get in without a password'}")
+            print(f"Password: {'set' if d['password'] else 'not set'}")
+            print(f"Passwordless-access key: {'enrolled' if app_key else 'missing (labelwerk-admin key app)'}"
+                  + (" - in use: login is off" if app_key and not d['login'] else " - unused while login is on" if app_key else ""))
+            print(f"Keys:     {sum(k['kind'] == 'client' for k in d['keys'])}   Devices: {len(d['sessions'])}")
+            return 0
+
+        if a.cmd == "login":
+            on = a.state_ == "on"
+            keep = a.keep_keys
+            loose = store.keys_without_login() if on else []
+            if on and not store.current()["password"]:
+                sys.exit("Set a password first: labelwerk-admin password")
+            if loose and not keep and not a.revoke_keys:
+                print("These keys were made while the login was off - by any device on your network:")
+                for k in loose:
+                    print(f"  {k['name']}  ({k['prefix']}...)  created {when(k['created'])}, last used {when(k['last_used'])}")
+                if sys.stdin.isatty():
+                    keep = input("Keep them? Only if you made them yourself. [y/N] ").strip().lower() in ("y", "yes")
+            gone = store.set_login(on, keep_keys=keep)
+            print(f"Login is {a.state_}." + (" Browsers without a login session are signed out." if on else ""))
+            if gone:
+                print(f"Revoked {len(gone)} key(s) made without a login: " + ", ".join(k["name"] for k in gone))
+            elif loose:
+                print("Kept the keys made without a login.")
+            return 0
+
+        if a.cmd == "password":
+            pw_ = generated() if a.generate else (sys.stdin.readline().rstrip("\n") if a.stdin else ask_password())
+            store.set_password(pw_)
+            print(f"New password: {pw_}" if a.generate else "Password set. Every browser logs in again.")
+            return 0
+
+        if a.cmd == "key":
+            d = store.current()
+            if a.action == "list":
+                if not d["keys"]:
+                    print("No keys.")
+                for k in d["keys"]:
+                    if k["kind"] == "app":
+                        print(f"{k['id']}  {k['prefix']}...  {'Access without password':<30} "
+                              f"{'in use: login is off' if not d['login'] else 'unused while login is on'}")
+                    else:
+                        print(f"{k['id']}  {k['prefix']}...  {k['name']:<30} "
+                              f"created {when(k['created'])}, last used {when(k['last_used'])}"
+                              + ("  (made without a login)" if k.get("without_login") else ""))
+                return 0
+            if a.action == "create":
+                entry, token = store.create_key(a.name or "")
+                print(f"Key for {entry['name']} (shown only now):\n{token}")
+                return 0
+            if a.action == "app":
+                entry, _ = store.create_key("Access without password", kind="app")
+                print("Passwordless-access key enrolled (used only while login is off).")
+                return 0
+            target = a.name or ""
+            k = next((k for k in d["keys"] if k["id"] == target), None) \
+                or next((k for k in d["keys"] if k["name"].lower() == target.lower()), None)
+            if not k:
+                sys.exit(f"No key {target!r} (see: labelwerk-admin key list)")
+            store.revoke_key(k["id"], allow_app=True)
+            print(f"Revoked {k['name']}.")
+            return 0
+
+        if a.cmd == "devices":
+            if a.sign_out:
+                print(f"Signed out {store.end_sessions()} device(s).")
+                return 0
+            d = store.current()
+            if not d["sessions"]:
+                print("No devices.")
+            for s in sorted(d["sessions"], key=lambda s: -s["last_used"]):
+                print(f"{s['id']}  {s['device']:<22} {'login' if s['kind'] == 'login' else 'open '}  last used {when(s['last_used'])}")
+            return 0
+
+        if a.cmd == "setup":
+            d = store.current()
+            if not any(k["kind"] == "app" for k in d["keys"]):
+                store.create_key("Access without password", kind="app")
+                print("Passwordless-access key enrolled (used only while login is off).")
+            new_pw = None
+            if a.generate_password:
+                new_pw = generated()
+            elif a.password_stdin:
+                new_pw = sys.stdin.readline().rstrip("\n")
+            if new_pw is not None:
+                store.set_password(new_pw)
+                if a.generate_password:
+                    print(f"New password: {new_pw}")
+                else:
+                    print("Password set.")
+            if a.login:
+                store.set_login(a.login == "on")
+                print(f"Login is {a.login}.")
+            elif not store.current()["password"]:
+                # Nothing decided yet: stay closed (login on, no password =
+                # only keys get in) until `login off` or a password is set.
+                print("No password yet: the web app stays closed until you set one or switch the login off.")
+            return 0
+        if a.cmd == "printer":
+            return printer_cmd(a, state)
+    except auth.AuthError as e:
+        sys.exit(str(e))
+    except PermissionError:
+        sys.exit(f"No permission for {state} - run as root.")
+    return 1
+
+
+def printer_cmd(a, state: Path) -> int:
+    book = printerbook.Book(state)
+    env = Path(a.supvan_env)
+    name = (a.name or "").strip()
+    if a.action != "list" and a.action != "add" and not printerbook.NAME_RE.match(name):
+        sys.exit("Which printer? Give its name as in: labelwerk-admin printer list")
+    if a.action == "add" and name and not printerbook.NAME_RE.match(name):
+        sys.exit("Printer names are lower case letters, digits and _ (see: labelwerk-admin printer list)")
+    names, info = supvan_printers()
+    ignored = read_ignore(env)
+
+    if a.action == "list":
+        if not names:
+            print("The printer server isn't running, or has no printer.")
+        for n in names:
+            e = book.get(n)
+            d = info.get(n) if isinstance(info.get(n), dict) else {}
+            roll = d.get("roll") if isinstance(d.get("roll"), dict) else None
+            size = (f"{roll.get('width_mm')}x{roll.get('height_mm')} (reported)" if roll and roll.get("width_mm")
+                    else f"{e['size']} (confirmed by hand)" if e.get("size") else "unknown")
+            state_ = "online" if d.get("online") else "off/unreachable" if d else "?"
+            print(f"{n:<28} {e.get('label') or '-':<22} roll {size:<26} {state_}"
+                  + ("   (default: the first)" if n == names[0] and len(names) > 1 else ""))
+        if ignored:
+            print("Removed (ignored by the printer server): " + ", ".join(ignored))
+        return 0
+
+    if a.action == "rename":
+        try:
+            label = book.set_label(name, a.label or "")
+        except ValueError as e:
+            sys.exit(str(e))
+        print(f"{name} is now called “{label}”." if label else f"{name} has its default name again.")
+        return 0
+
+    if a.action == "remove":
+        if not names:
+            print("The printer server isn't answering, so the name can't be checked; going ahead.")
+        elif name not in names and name not in ignored and name not in book.current():
+            sys.exit(f"No printer {name!r} (see: labelwerk-admin printer list)")
+        if not confirm(f"Remove {name}? The printer server restarts; a print running now is interrupted "
+                       "(Labelwerk offers Retry).", a.yes or a.no_restart):
+            return 1
+        if name not in ignored:
+            write_ignore(env, ignored + [name])
+        as_owner(state, lambda st: printerbook.Book(st).change(lambda data: data.pop(name, None)))
+        print(f"{name} is on the printer server's ignore list: it won't be paired or added again.")
+        restart_supvan(a.no_restart)
+        return 0
+
+    # add
+    if name:
+        if name not in ignored:
+            print(f"{name} isn't on the ignore list.")
+        else:
+            write_ignore(env, [n for n in ignored if n != name])
+            print(f"{name} taken off the ignore list.")
+    if not confirm("Look for printers now? The printer server restarts (finds and pairs every Supvan printer "
+                   "that is on and in range); a print running now is interrupted.", a.yes or a.no_restart):
+        return 1
+    restart_supvan(a.no_restart)
+    if a.no_restart:
+        return 0
+    before = set(names)
+    print("Looking... (turn the printer on, near the server)")
+    found = set()
+    for _ in range(max(1, a.wait // 3)):
+        time.sleep(3)
+        now, _ = supvan_printers()
+        found = set(now) - before
+        if found or (name and name in now):
+            break
+    if found:
+        print("New: " + ", ".join(sorted(found)))
+    elif name and name in supvan_printers()[0]:
+        print(f"{name} is back.")
+    else:
+        print("No new printer found. Is it on, charged and close to the server? Then run this again.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

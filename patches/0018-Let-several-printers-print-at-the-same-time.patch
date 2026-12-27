@@ -1,0 +1,59 @@
+From ab28b3c6b42eebd13003a80eb2413e520793ccb5 Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Fri, 25 Dec 2026 16:36:54 +0000
+Subject: [PATCH 18/20] Let several printers print at the same time
+
+Jobs took turns through one lock for all printers, so with two printers the
+second waited for the first to finish (and a printer cooling its head held
+up every other one). The lock is now per printer: two jobs still never
+interleave on one printer, different printers print in parallel.
+---
+ crates/supvan-app/src/ipp_server.rs | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 3be4cf9..27c5b50 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -42,10 +42,16 @@ impl From<&MaterialInfo> for RollFingerprint {
+     }
+ }
+ 
+-/// Last-seen roll per printer name.
+-/// One job at a time on the printer. The framework starts a worker per
+-/// request at once; without this two jobs could interleave their labels.
+-static PRINTING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
++/// One job at a time per printer. The framework starts a worker per request
++/// at once; without this two jobs could interleave their labels. Different
++/// printers print at the same time.
++static PRINTING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
++    LazyLock::new(Default::default);
++
++fn print_lock(printer: &str) -> Arc<tokio::sync::Mutex<()>> {
++    let mut locks = PRINTING.lock().unwrap_or_else(|e| e.into_inner());
++    locks.entry(printer.to_string()).or_default().clone()
++}
+ 
+ /// Jobs that haven't finished yet (waiting, printing or held), by id, with
+ /// when they were last seen. Each holds its document (up to 2 MB) in memory,
+@@ -74,6 +80,7 @@ fn job_done(id: u32) {
+     }
+ }
+ 
++/// Last-seen roll per printer name.
+ static ROLLS: LazyLock<Mutex<HashMap<String, RollFingerprint>>> = LazyLock::new(Default::default);
+ 
+ /// The current config of the printer named `name`.
+@@ -433,7 +440,8 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+                         "too many jobs waiting ({MAX_LIVE_JOBS}) — try again later"
+                     )));
+                 }
+-                let _printing = PRINTING.lock().await;
++                let lock = print_lock(&ctx.printer_name);
++                let _printing = lock.lock().await;
+                 if ctx.is_canceled() {
+                     job_done(ctx.id);
+                     crate::job::job_ended(ctx.id, false);
+-- 
+2.43.0
+

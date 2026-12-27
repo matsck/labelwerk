@@ -1,0 +1,287 @@
+From 4a3641be47bd33a5d0c1fc01fa6d4e29a5f50eae Mon Sep 17 00:00:00 2001
+From: Labelwerk <labelwerk@localhost>
+Date: Sat, 12 Dec 2026 09:29:40 +0000
+Subject: [PATCH 10/20] Keep the last log lines in memory and serve them on
+ localhost
+
+For a log view in a local tool (Labelwerk) without giving it access to
+the system journal. A logger wraps env_logger: every record still goes to
+stderr exactly as RUST_LOG says, and the last 1000 lines at info and above
+- whatever RUST_LOG is - are kept in memory.
+
+Served next to the printer details at
+http://127.0.0.1:$SUPVAN_INFO_PORT/log.json?after=SEQ: lines after SEQ
+(at most 1000), the newest seq, and a boot id that changes when the
+service restarts. Messages are cut at 2000 characters.
+---
+ crates/supvan-app/src/info.rs   |  31 +++++-
+ crates/supvan-app/src/logbuf.rs | 178 ++++++++++++++++++++++++++++++++
+ crates/supvan-app/src/main.rs   |   3 +-
+ 3 files changed, 207 insertions(+), 5 deletions(-)
+ create mode 100644 crates/supvan-app/src/logbuf.rs
+
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index 13fbb30..05eee44 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -7,7 +7,8 @@
+ //! (battery low, USB power) that no IPP attribute takes.
+ //!
+ //! Updated by every status poll (~30 s) and after every print. Served at
+-//! `http://127.0.0.1:$SUPVAN_INFO_PORT/status.json` (default 8632, `0` = off).
++//! `http://127.0.0.1:$SUPVAN_INFO_PORT/status.json` (default 8632, `0` = off),
++//! next to the recent log lines at `/log.json` ([`crate::logbuf`]).
+ //! Bound to 127.0.0.1 only: nothing here is reachable from the network.
+ 
+ use std::collections::BTreeMap;
+@@ -234,11 +235,28 @@ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+     sock.shutdown().await
+ }
+ 
+-/// `GET /status.json` (or `/`) → the JSON; anything else → `None`.
++/// `GET /status.json` (or `/`) → the printer details; `GET
++/// /log.json[?after=N]` → log lines after `N` ([`crate::logbuf`]);
++/// anything else → `None`.
+ fn route(request_line: &str) -> Option<String> {
+     let mut parts = request_line.split_whitespace();
+-    let (method, path) = (parts.next()?, parts.next()?);
+-    (method == "GET" && matches!(path, "/" | "/status.json")).then(to_json)
++    let (method, target) = (parts.next()?, parts.next()?);
++    if method != "GET" {
++        return None;
++    }
++    let (path, query) = target.split_once('?').unwrap_or((target, ""));
++    match path {
++        "/" | "/status.json" => Some(to_json()),
++        "/log.json" => {
++            let after = query
++                .split('&')
++                .find_map(|kv| kv.strip_prefix("after="))
++                .map(|v| v.parse::<u64>().ok())
++                .unwrap_or(Some(0))?;
++            Some(crate::logbuf::to_json(after))
++        }
++        _ => None,
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -291,5 +309,10 @@ mod tests {
+         assert!(route("GET /../etc/passwd HTTP/1.1").is_none());
+         assert!(route("").is_none());
+         assert!(route("GET").is_none());
++        assert!(route("GET /log.json HTTP/1.1").is_some());
++        assert!(route("GET /log.json?after=5 HTTP/1.1").is_some());
++        assert!(route("GET /log.json?after=-1 HTTP/1.1").is_none());
++        assert!(route("GET /log.json?after=abc HTTP/1.1").is_none());
++        assert!(route("POST /log.json HTTP/1.1").is_none());
+     }
+ }
+diff --git a/crates/supvan-app/src/logbuf.rs b/crates/supvan-app/src/logbuf.rs
+new file mode 100644
+index 0000000..004d6e3
+--- /dev/null
++++ b/crates/supvan-app/src/logbuf.rs
+@@ -0,0 +1,178 @@
++//! The last log lines, kept in memory for local tools (Labelwerk's log
++//! view) — served by [`crate::info`] at `/log.json`.
++//!
++//! Everything still goes to stderr (the journal) exactly as `RUST_LOG` says;
++//! the buffer additionally keeps every line at `info` and above — whatever
++//! `RUST_LOG` is — so the log view works even when the journal only gets
++//! errors. Lost when the service restarts; the journal is the full record.
++
++use std::collections::VecDeque;
++use std::sync::{LazyLock, Mutex};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use log::{Level, LevelFilter, Log, Metadata, Record};
++use serde::Serialize;
++
++/// Lines kept.
++pub const CAPACITY: usize = 1000;
++/// Longest message kept per line, in characters.
++const MAX_MESSAGE: usize = 2000;
++/// Most lines one request returns.
++pub const MAX_PER_REQUEST: usize = 1000;
++
++#[derive(Debug, Clone, Serialize)]
++pub struct Line {
++    /// Increases by one per line, from 1, for this run of the service.
++    pub seq: u64,
++    /// Unix time in seconds (with milliseconds).
++    pub time: f64,
++    pub level: &'static str,
++    pub target: String,
++    pub message: String,
++}
++
++struct Ring {
++    lines: VecDeque<Line>,
++    next: u64,
++}
++
++static RING: LazyLock<Mutex<Ring>> = LazyLock::new(|| {
++    Mutex::new(Ring {
++        lines: VecDeque::with_capacity(CAPACITY),
++        next: 1,
++    })
++});
++
++/// When this run of the service started (Unix seconds). Changes on every
++/// restart, so a client knows its `seq` position no longer applies.
++pub static BOOT: LazyLock<u64> = LazyLock::new(|| {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++});
++
++pub fn push(level: Level, target: &str, message: String) {
++    let time = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs_f64())
++        .unwrap_or(0.0);
++    let message = if message.chars().count() > MAX_MESSAGE {
++        let mut m: String = message.chars().take(MAX_MESSAGE).collect();
++        m.push('…');
++        m
++    } else {
++        message
++    };
++    let Ok(mut ring) = RING.lock() else { return };
++    let seq = ring.next;
++    ring.next += 1;
++    if ring.lines.len() == CAPACITY {
++        ring.lines.pop_front();
++    }
++    ring.lines.push_back(Line {
++        seq,
++        time: (time * 1000.0).round() / 1000.0,
++        level: match level {
++            Level::Error => "error",
++            Level::Warn => "warn",
++            Level::Info => "info",
++            Level::Debug => "debug",
++            Level::Trace => "trace",
++        },
++        target: target.to_string(),
++        message,
++    });
++}
++
++/// Lines after `after` (oldest first, at most [`MAX_PER_REQUEST`]), and the
++/// newest `seq` there is.
++pub fn since(after: u64) -> (Vec<Line>, u64) {
++    let Ok(ring) = RING.lock() else {
++        return (Vec::new(), 0);
++    };
++    let last = ring.next - 1;
++    let lines: Vec<Line> = ring
++        .lines
++        .iter()
++        .filter(|l| l.seq > after)
++        .cloned()
++        .collect();
++    let skip = lines.len().saturating_sub(MAX_PER_REQUEST);
++    (lines.into_iter().skip(skip).collect(), last)
++}
++
++pub fn to_json(after: u64) -> String {
++    let (lines, last) = since(after);
++    serde_json::json!({ "boot": *BOOT, "last": last, "capacity": CAPACITY, "lines": lines })
++        .to_string()
++}
++
++/// Logger that hands every record to env_logger (stderr, filtered by
++/// `RUST_LOG` as before) and keeps `info` and above in the ring.
++struct Tee {
++    inner: env_logger::Logger,
++}
++
++impl Log for Tee {
++    fn enabled(&self, metadata: &Metadata) -> bool {
++        metadata.level() <= Level::Info || self.inner.enabled(metadata)
++    }
++
++    fn log(&self, record: &Record) {
++        if self.inner.matches(record) {
++            self.inner.log(record);
++        }
++        if record.level() <= Level::Info {
++            push(record.level(), record.target(), record.args().to_string());
++        }
++    }
++
++    fn flush(&self) {
++        self.inner.flush();
++    }
++}
++
++/// Install the logger (replaces `env_logger::init`).
++pub fn init() {
++    let inner = env_logger::Builder::from_default_env().build();
++    let max = inner.filter().max(LevelFilter::Info);
++    LazyLock::force(&BOOT);
++    if log::set_boxed_logger(Box::new(Tee { inner })).is_ok() {
++        log::set_max_level(max);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn keeps_the_last_lines_in_order_and_serves_increments() {
++        let (_, start) = since(u64::MAX);
++        for i in 0..(CAPACITY + 50) {
++            push(Level::Info, "t", format!("line {i}"));
++        }
++        let (all, last) = since(0);
++        assert_eq!(all.len(), CAPACITY, "only the last {CAPACITY} kept");
++        assert_eq!(last, start + (CAPACITY + 50) as u64);
++        assert!(all.windows(2).all(|w| w[0].seq + 1 == w[1].seq));
++        assert_eq!(
++            all.last().unwrap().message,
++            format!("line {}", CAPACITY + 49)
++        );
++        let (new, _) = since(last - 3);
++        assert_eq!(new.len(), 3, "increment after a known seq");
++        let (none, _) = since(last);
++        assert!(none.is_empty());
++    }
++
++    #[test]
++    fn long_messages_are_cut() {
++        push(Level::Warn, "t", "x".repeat(10_000));
++        let (lines, _) = since(0);
++        let l = lines.last().unwrap();
++        assert_eq!(l.level, "warn");
++        assert_eq!(l.message.chars().count(), MAX_MESSAGE + 1);
++    }
++}
+diff --git a/crates/supvan-app/src/main.rs b/crates/supvan-app/src/main.rs
+index 9d0fd6b..1f225d0 100644
+--- a/crates/supvan-app/src/main.rs
++++ b/crates/supvan-app/src/main.rs
+@@ -16,6 +16,7 @@ mod info;
+ mod ipp_job;
+ mod ipp_server;
+ mod job;
++mod logbuf;
+ mod mock;
+ mod printer_device;
+ 
+@@ -24,7 +25,7 @@ const DEFAULT_PORT: u16 = 8631;
+ 
+ #[tokio::main]
+ async fn main() {
+-    let _ = env_logger::try_init();
++    logbuf::init();
+ 
+     let host = std::env::var("SUPVAN_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+     let port =
+-- 
+2.43.0
+

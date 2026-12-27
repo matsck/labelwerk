@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# Data written when the app runs from a checkout (keys, password, queue)
+app/state/
+
+# Build and packaging leftovers
+*.tar.gz
+*.tmp
+.*.tmp
