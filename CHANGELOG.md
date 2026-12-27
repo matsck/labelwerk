@@ -4,7 +4,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
-## Unreleased
+## 1.0.2 (2026-12-27)
 
 - After adding a text or QR code, the cursor jumps into its text box a moment
   later. On a slow device that could happen after you had already moved on
