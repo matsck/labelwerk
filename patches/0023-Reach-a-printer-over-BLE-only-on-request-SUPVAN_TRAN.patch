@@ -1,4 +1,4 @@
-From 19c8bf28fc691618bbf28b5b14e7f0859e7d1697 Mon Sep 17 00:00:00 2001
+From 687976a7e939e648d6f66b708f479a8e3d3823cb Mon Sep 17 00:00:00 2001
 From: Stickerbox <stickerbox@localhost>
 Date: Mon, 28 Dec 2026 11:40:21 +0000
 Subject: [PATCH] Reach a printer over BLE only, on request
@@ -14,12 +14,35 @@ discovery found or else the Classic one. The default (auto) is unchanged:
 USB, then Classic Bluetooth, then BLE. The order is now a plain function
 with tests.
 
+A printer paired over Classic Bluetooth would still be connected over
+Classic: BlueZ always uses the only bearer a device is paired on, and the
+GATT lookup then finds nothing. So before connecting, a paired printer gets
+BlueZ's PreferredBearer set to "le" (after a short LE scan if BlueZ hasn't
+seen it advertise yet). BlueZ offers that property only with
+Experimental = true; without it the log says what to change. Unpaired
+(BLE-only) printers skip this.
+
 This is the first step towards printing through Bluetooth proxies, which
 only carry BLE.
 ---
+ Cargo.lock                      |   1 +
  crates/supvan-app/src/device.rs | 121 ++++++++++++++++++++++++++++----
- 1 file changed, 107 insertions(+), 14 deletions(-)
+ crates/supvan-proto/Cargo.toml  |   4 +-
+ crates/supvan-proto/src/ble.rs  | 106 ++++++++++++++++++++++++++++
+ 4 files changed, 217 insertions(+), 15 deletions(-)
 
+diff --git a/Cargo.lock b/Cargo.lock
+index 64a731f..93e149f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1474,6 +1474,7 @@ version = "0.5.1"
+ dependencies = [
+  "async-trait",
+  "bluer",
++ "dbus",
+  "futures-util",
+  "libc",
+  "liblzma",
 diff --git a/crates/supvan-app/src/device.rs b/crates/supvan-app/src/device.rs
 index 2114567..4139038 100644
 --- a/crates/supvan-app/src/device.rs
@@ -157,6 +180,148 @@ index 2114567..4139038 100644
 +        assert!(links(&entry(true, false, false), TransportPref::Ble).is_empty());
 +    }
 +}
+diff --git a/crates/supvan-proto/Cargo.toml b/crates/supvan-proto/Cargo.toml
+index 1eee860..3ac7724 100644
+--- a/crates/supvan-proto/Cargo.toml
++++ b/crates/supvan-proto/Cargo.toml
+@@ -17,10 +17,12 @@ uuid = "1"
+ # BlueZ build deps. Enable with `--features ble`.
+ bluer = { version = "0.17", optional = true, features = ["bluetoothd"] }
+ futures-util = { version = "0.3", optional = true }
++# Sets BlueZ's PreferredBearer, which bluer has no call for.
++dbus = { version = "0.9", optional = true }
+ 
+ [dev-dependencies]
+ tokio = { workspace = true, features = ["macros", "rt"] }
+ 
+ [features]
+ default = []
+-ble = ["dep:bluer", "dep:futures-util"]
++ble = ["dep:bluer", "dep:futures-util", "dep:dbus"]
+diff --git a/crates/supvan-proto/src/ble.rs b/crates/supvan-proto/src/ble.rs
+index ed85790..7d91d3e 100644
+--- a/crates/supvan-proto/src/ble.rs
++++ b/crates/supvan-proto/src/ble.rs
+@@ -126,6 +126,7 @@ mod imp {
+             }
+ 
+             let device = adapter.device(addr)?;
++            prefer_le(&adapter, &device, addr).await;
+             connect_with_retry(&device).await?;
+             // Trusted lets BlueZ re-establish the link later without an agent,
+             // matching what the classic path does after pairing.
+@@ -210,6 +211,111 @@ mod imp {
+         Ok(())
+     }
+ 
++    /// BlueZ's D-Bus timeout for the PreferredBearer calls.
++    const DBUS_TIMEOUT: Duration = Duration::from_secs(5);
++    /// How long to listen for LE advertisements before BlueZ offers
++    /// PreferredBearer for a printer it has only seen over classic Bluetooth.
++    const BEARER_SCAN_WINDOW: Duration = Duration::from_secs(8);
++
++    /// Read (`None`) or write (`Some`) the device's `PreferredBearer`.
++    /// `Err` when BlueZ doesn't offer the property for this device.
++    async fn bearer(
++        path: String,
++        set: Option<&'static str>,
++    ) -> std::result::Result<String, String> {
++        tokio::task::spawn_blocking(move || {
++            use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
++            let conn = dbus::blocking::Connection::new_system().map_err(|e| e.to_string())?;
++            let proxy = conn.with_proxy("org.bluez", path, DBUS_TIMEOUT);
++            match set {
++                Some(v) => proxy
++                    .set("org.bluez.Device1", "PreferredBearer", v.to_string())
++                    .map(|()| v.to_string()),
++                None => proxy.get::<String>("org.bluez.Device1", "PreferredBearer"),
++            }
++            .map_err(|e| e.to_string())
++        })
++        .await
++        .map_err(|e| e.to_string())?
++    }
++
++    /// A printer that speaks both classic Bluetooth and BLE on one address
++    /// and is paired over classic: BlueZ always connects a device over the
++    /// only bearer it is paired on, so `Connect()` opens classic Bluetooth
++    /// and finds no GATT services. Ask BlueZ to use LE instead.
++    ///
++    /// BlueZ (5.80+) offers `PreferredBearer` only with `Experimental = true`
++    /// and only once it has seen the device over both bearers, so listen for
++    /// LE advertisements first if it isn't offered yet. Never fails: if it
++    /// can't be set, the connect below fails with the usual errors and the
++    /// log says what to change. Unpaired devices (BLE-only printers, which
++    /// are never bonded) don't need it and skip this.
++    async fn prefer_le(adapter: &Adapter, device: &Device, addr: Address) {
++        if !device.is_paired().await.unwrap_or(false) {
++            return;
++        }
++        let path = format!(
++            "/org/bluez/{}/dev_{}",
++            adapter.name(),
++            addr.to_string().replace(':', "_")
++        );
++        let mut current = bearer(path.clone(), None).await;
++        if current.is_err() {
++            current = scan_until_bearer(adapter, &path).await;
++        }
++        match current {
++            Ok(v) if v == "le" => {}
++            Ok(v) => {
++                // Changes only take effect while disconnected.
++                if device.is_connected().await.unwrap_or(false) {
++                    let _ = device.disconnect().await;
++                }
++                match bearer(path, Some("le")).await {
++                    Ok(_) => log::info!(
++                        "BLE: asked BlueZ to reach {addr} over BLE (PreferredBearer {v} -> le)"
++                    ),
++                    Err(e) => log::warn!("BLE: could not set PreferredBearer on {addr}: {e}"),
++                }
++            }
++            Err(e) => log::warn!(
++                "BLE: {addr} is paired over classic Bluetooth, so BlueZ will connect over classic \
++                 unless told otherwise, and it does not offer that setting ({e}). Set \
++                 `Experimental = true` under [General] in /etc/bluetooth/main.conf, run \
++                 `systemctl restart bluetooth`, and make sure the printer is on."
++            ),
++        }
++    }
++
++    /// Run an LE-only scan until BlueZ offers `PreferredBearer` on `path`
++    /// (it has then seen the device advertise over LE), at most
++    /// [`BEARER_SCAN_WINDOW`]. The scan ends before returning.
++    async fn scan_until_bearer(
++        adapter: &Adapter,
++        path: &str,
++    ) -> std::result::Result<String, String> {
++        log::info!("BLE: listening for the printer over BLE");
++        adapter
++            .set_discovery_filter(DiscoveryFilter {
++                transport: DiscoveryTransport::Le,
++                ..Default::default()
++            })
++            .await
++            .map_err(|e| e.to_string())?;
++        let events = adapter
++            .discover_devices()
++            .await
++            .map_err(|e| e.to_string())?;
++        let deadline = tokio::time::Instant::now() + BEARER_SCAN_WINDOW;
++        let mut last = bearer(path.to_string(), None).await;
++        while last.is_err() && tokio::time::Instant::now() < deadline {
++            tokio::time::sleep(Duration::from_millis(500)).await;
++            last = bearer(path.to_string(), None).await;
++        }
++        // Dropping the stream ends the discovery session before connecting.
++        drop(events);
++        last
++    }
++
+     /// Connect, bounding each attempt well inside bluer's 120 s D-Bus budget.
+     async fn connect_with_retry(device: &Device) -> Result<()> {
+         let mut last = None;
 -- 
 2.43.0
 

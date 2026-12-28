@@ -9,7 +9,11 @@ and `./install.sh`.
 - Experimental: `SUPVAN_TRANSPORT=ble` in `/etc/default/supvan-printer-app`
   reaches the printer over Bluetooth Low Energy instead of Classic
   Bluetooth (patch 23). The T50 series speaks both. This is the first step
-  towards printing through Home Assistant's Bluetooth proxies.
+  towards printing through Home Assistant's Bluetooth proxies. Tested
+  printing on a T50M Pro. On a machine where the printer is paired over
+  Classic Bluetooth, BlueZ needs `Experimental = true` in
+  `/etc/bluetooth/main.conf`; supvan-cups then tells BlueZ to use BLE and
+  logs what to change if it can't.
 
 ## 1.1.0 (2026-12-27)
 
