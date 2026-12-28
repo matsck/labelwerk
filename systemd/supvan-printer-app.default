@@ -54,6 +54,11 @@ SUPVAN_ROTATE=0
 # here if computers reach the printer under a router's name, e.g. labels.fritz.box.
 #SUPVAN_ALLOWED_HOSTS=
 
+# How to reach the printer: auto (USB, then Classic Bluetooth, then BLE) or
+# ble (BLE only; the T50 series answers BLE on its Classic address). BLE is
+# what Bluetooth proxies carry. Experimental.
+#SUPVAN_TRANSPORT=auto
+
 # supvan-cups' own page (port 8631) has a form that writes a label size onto
 # blank RFID tags. Off; 1 = on (posts accepted only from that page itself).
 #SUPVAN_MEDIA_FORM=0

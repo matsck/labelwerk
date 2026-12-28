@@ -28,7 +28,7 @@ IPP name (see [Useful commands](#useful-commands)).
                                     label printer   (RFID tag on the roll → label size)
 ```
 
-- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-two local
+- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-three local
   patches) is the printer driver: protocol, roll detection, holding jobs while
   the printer is off, and an IPP Everywhere printer any OS can use.
 - **Stickerbox** never talks to the printer. It renders labels at the
@@ -195,12 +195,13 @@ Behaviour:
 | `SUPVAN_IGNORE` | unset | *(patch 16)* Printers to leave alone — not paired, not added, forgotten if they were: comma-separated printer names (`/ipp/print/<name>`), Bluetooth names or addresses. `stickerbox-admin printer remove\|add` sets it. |
 | `SUPVAN_ALLOWED_HOSTS` | unset | *(patch 21)* Extra host names port 8631 answers to (comma-separated), besides IP addresses, names without a dot, `.local`, `.lan`, `.home.arpa`, `.internal`, `.localdomain` and the machine's name. Others get **421** — a web page can't reach the port under its own domain (DNS rebinding). |
 | `SUPVAN_MEDIA_FORM` | unset | *(patch 21)* `1` turns on supvan-cups' media form (`http://<vm>:8631/media/<name>`), which records a label size and writes it onto **blank** RFID tags (genuine tags are refused). Posts are accepted only from that page itself. Stickerbox doesn't use it. |
+| `SUPVAN_TRANSPORT` | `auto` | *(patch 23, experimental)* `auto`: USB, then Classic Bluetooth, then BLE. `ble`: BLE only - the T50 series answers BLE on its Classic address (service `e0ff`, which it doesn't advertise). |
 | `SUPVAN_HOST` | `0.0.0.0` | Listen address of port 8631. `127.0.0.1` = this machine only, not announced (patch 14); `install.sh --printing` sets it. |
 | `SUPVAN_MOCK` | unset | `1` = simulated printer, for testing: `SUPVAN_MOCK_FAIL`, `SUPVAN_MOCK_FAIL_AFTER` simulate failures, `SUPVAN_MOCK_DELAY_MS` makes a run take that long, `SUPVAN_MOCK_REMAINING` (230) and `SUPVAN_MOCK_BATTERY` (`low`/`usb`) set the simulated roll and battery; `SUPVAN_MOCK_PRINTERS=N` simulates N printers, `SUPVAN_MOCK_ROLLS=40x30,50x80,none` their rolls (`none` = untagged). |
 
 ## Local supvan-cups patches
 
-Twenty-two commits on top of upstream `908430b`, in `patches/` (apply in order with
+Twenty-three commits on top of upstream `908430b`, in `patches/` (apply in order with
 `git am`). All workspace tests and clippy pass with them.
 
 | # | File | Fixes |
@@ -227,6 +228,7 @@ Twenty-two commits on top of upstream `908430b`, in `patches/` (apply in order w
 | 20 | `0020-Forget-the-roll-when-the-lid-opens-…` | After swapping a tagged roll for an untagged one, the old roll was still reported |
 | 21 | `0021-Guard-the-IPP-port-against-requests-from-web-pages-…` | A web page opened on the network could make a browser print or cancel through port 8631 (a `text/plain` POST needs no CORS preflight and was parsed as IPP), read it via DNS rebinding, and post the media form. Now: local host names only, `Content-Type: application/ipp` required, foreign `Origin` refused, media form off unless `SUPVAN_MEDIA_FORM=1` |
 | 22 | `0022-Update-serde_json-and-tokio-…` | serde_json and tokio had security advisories (RUSTSEC-2026-0649, -0650, -0659, -0386); no route from the network, updated in `Cargo.lock` anyway |
+| 23 | `0023-Reach-a-printer-over-BLE-only-on-request-…` | The T50 series also speaks BLE, but doesn't advertise its service, so supvan-cups only ever used Classic Bluetooth. `SUPVAN_TRANSPORT=ble` uses BLE only (first step towards Bluetooth proxies) |
 
 Each patch's commit message explains the why and how in detail
 (`git -C /opt/supvan-cups log`, or the top of each `.patch` file). What you
@@ -286,12 +288,12 @@ raster page 0: 8000x16000 dots is more than 40000000 pixels
 
 ## Updating supvan-cups (git)
 
-`/opt/supvan-cups` is upstream plus our twenty-two commits.
+`/opt/supvan-cups` is upstream plus our twenty-three commits.
 
 ```bash
 cd /opt/supvan-cups
 git status                 # must be clean
-git log --oneline -22      # our twenty-two commits on top of upstream
+git log --oneline -23      # our twenty-three commits on top of upstream
 git fetch origin
 git rebase origin/master   # replays our commits onto the new upstream
 make build
@@ -314,7 +316,7 @@ make build && systemctl stop supvan-printer-app && make install && systemctl sta
 ```
 
 "Patch does not apply" / "already exists": `git am --abort`, then compare
-`git log --oneline -22` with the `patches/` folder — that patch is probably
+`git log --oneline -23` with the `patches/` folder — that patch is probably
 already in.
 
 From scratch: `install.sh` on a fresh server, or by hand: clone upstream,

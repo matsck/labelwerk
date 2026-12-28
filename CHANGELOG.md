@@ -4,6 +4,13 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
+## Unreleased
+
+- Experimental: `SUPVAN_TRANSPORT=ble` in `/etc/default/supvan-printer-app`
+  reaches the printer over Bluetooth Low Energy instead of Classic
+  Bluetooth (patch 23). The T50 series speaks both. This is the first step
+  towards printing through Home Assistant's Bluetooth proxies.
+
 ## 1.1.0 (2026-12-27)
 
 Labelwerk is now called **Stickerbox**: several other label printing projects
@@ -60,7 +67,7 @@ Entries below are from before the rename.
   such as Home Assistant; a headless mode with the API only.
 - **install.sh**: one script for first install, updates and uninstall; looks
   first, then asks per step; live view of every step.
-- **supvan-cups**: twenty-two patches (`patches/`, MIT) — continuous runs,
+- **supvan-cups**: twenty-three patches (`patches/`, MIT) — continuous runs,
   resuming interrupted jobs, cancelling, leaving labels out of a running job,
   printer details and log for local tools, several printers, and more.
 

@@ -1,0 +1,162 @@
+From 19c8bf28fc691618bbf28b5b14e7f0859e7d1697 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
+Date: Mon, 28 Dec 2026 11:40:21 +0000
+Subject: [PATCH] Reach a printer over BLE only, on request
+ (SUPVAN_TRANSPORT=ble)
+
+The T50 series speaks Classic Bluetooth and BLE on the same address. Its
+BLE side has the e0ff service (notify ffe1, write ffe9) the BLE pipe already
+knows, but it doesn't advertise the service, so discovery only ever finds
+the printer over Classic Bluetooth and the BLE pipe is never used.
+
+SUPVAN_TRANSPORT=ble makes open_supvan use BLE only, with the BLE address
+discovery found or else the Classic one. The default (auto) is unchanged:
+USB, then Classic Bluetooth, then BLE. The order is now a plain function
+with tests.
+
+This is the first step towards printing through Bluetooth proxies, which
+only carry BLE.
+---
+ crates/supvan-app/src/device.rs | 121 ++++++++++++++++++++++++++++----
+ 1 file changed, 107 insertions(+), 14 deletions(-)
+
+diff --git a/crates/supvan-app/src/device.rs b/crates/supvan-app/src/device.rs
+index 2114567..4139038 100644
+--- a/crates/supvan-app/src/device.rs
++++ b/crates/supvan-app/src/device.rs
+@@ -167,25 +167,118 @@ pub fn register_supvan(
+     );
+ }
+ 
+-/// Open `supvan://<slug>`: USB when present, else Bluetooth, else BLE.
+-async fn open_supvan(slug: &str) -> Option<KsDevice> {
+-    let entry = SUPVAN_MAP.lock().unwrap().get(slug).cloned()?;
++/// How to reach a printer, set with `SUPVAN_TRANSPORT`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum TransportPref {
++    /// USB when present, else Classic Bluetooth, else BLE (the default).
++    Auto,
++    /// BLE only. Dual-mode printers (the T50 series) answer BLE on the same
++    /// address as Classic Bluetooth, so the Classic address is used when
++    /// discovery found no BLE one: they don't advertise their GATT service.
++    Ble,
++}
+ 
+-    if let Some(path) = entry.hidraw_path.as_deref() {
+-        if let Some(dev) = open_usb(path) {
+-            return Some(dev);
++static TRANSPORT: LazyLock<TransportPref> = LazyLock::new(|| {
++    let pref = crate::env::parsed("SUPVAN_TRANSPORT", "auto or ble", |v| {
++        match v.to_ascii_lowercase().as_str() {
++            "" | "auto" => Some(TransportPref::Auto),
++            "ble" => Some(TransportPref::Ble),
++            _ => None,
+         }
+-        log::warn!("open_supvan: USB open failed for {slug} ({path}), falling back to BT");
++    })
++    .unwrap_or(TransportPref::Auto);
++    if pref == TransportPref::Ble {
++        log::info!("device: SUPVAN_TRANSPORT=ble - printers are reached over BLE only");
+     }
+-    if let Some(addr) = entry.bt_address.as_deref() {
+-        if let Some(dev) = open_bt(addr).await {
+-            return Some(dev);
++    pref
++});
++
++/// One way to reach a printer, in the order [`links`] returns them.
++#[derive(Debug, PartialEq, Eq)]
++enum Link<'a> {
++    Usb(&'a str),
++    Bt(&'a str),
++    Ble(&'a str),
++}
++
++/// The ways to try for `entry`, in order.
++fn links(entry: &SupvanTransports, pref: TransportPref) -> Vec<Link<'_>> {
++    match pref {
++        TransportPref::Ble => entry
++            .ble_address
++            .as_deref()
++            .or(entry.bt_address.as_deref())
++            .map(Link::Ble)
++            .into_iter()
++            .collect(),
++        TransportPref::Auto => {
++            let mut out = Vec::new();
++            out.extend(entry.hidraw_path.as_deref().map(Link::Usb));
++            out.extend(entry.bt_address.as_deref().map(Link::Bt));
++            out.extend(entry.ble_address.as_deref().map(Link::Ble));
++            out
+         }
+-        log::warn!("open_supvan: BT open failed for {slug} ({addr}), trying BLE");
+     }
+-    if let Some(addr) = entry.ble_address.as_deref() {
+-        return open_ble(addr).await;
++}
++
++/// Open `supvan://<slug>`: USB when present, else Bluetooth, else BLE - or
++/// BLE only with `SUPVAN_TRANSPORT=ble`.
++async fn open_supvan(slug: &str) -> Option<KsDevice> {
++    let entry = SUPVAN_MAP.lock().unwrap().get(slug).cloned()?;
++    let tries = links(&entry, *TRANSPORT);
++    if tries.is_empty() {
++        log::warn!("open_supvan: no transports for {slug}");
++    }
++    for link in tries {
++        let dev = match link {
++            Link::Usb(path) => open_usb(path),
++            Link::Bt(addr) => open_bt(addr).await,
++            Link::Ble(addr) => open_ble(addr).await,
++        };
++        if dev.is_some() {
++            return dev;
++        }
++        log::warn!("open_supvan: {link:?} failed for {slug}");
+     }
+-    log::warn!("open_supvan: no transports for {slug}");
+     None
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn entry(usb: bool, bt: bool, ble: bool) -> SupvanTransports {
++        SupvanTransports {
++            hidraw_path: usb.then(|| "/dev/hidraw0".to_string()),
++            bt_address: bt.then(|| "A4:93:40:8B:97:E1".to_string()),
++            ble_address: ble.then(|| "A4:93:40:00:00:01".to_string()),
++        }
++    }
++
++    #[test]
++    fn auto_tries_usb_then_bluetooth_then_ble() {
++        assert_eq!(
++            links(&entry(true, true, true), TransportPref::Auto),
++            vec![
++                Link::Usb("/dev/hidraw0"),
++                Link::Bt("A4:93:40:8B:97:E1"),
++                Link::Ble("A4:93:40:00:00:01")
++            ]
++        );
++    }
++
++    #[test]
++    fn ble_only_uses_the_ble_address_or_the_classic_one() {
++        assert_eq!(
++            links(&entry(true, true, true), TransportPref::Ble),
++            vec![Link::Ble("A4:93:40:00:00:01")]
++        );
++        // A T50 found only over Classic Bluetooth: same address over BLE.
++        assert_eq!(
++            links(&entry(false, true, false), TransportPref::Ble),
++            vec![Link::Ble("A4:93:40:8B:97:E1")]
++        );
++        // USB only: nothing to reach over BLE.
++        assert!(links(&entry(true, false, false), TransportPref::Ble).is_empty());
++    }
++}
+-- 
+2.43.0
+
