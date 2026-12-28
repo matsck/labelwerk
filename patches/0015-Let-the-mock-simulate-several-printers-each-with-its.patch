@@ -1,7 +1,7 @@
-From c380b6ea1c2e8e40b98a65859ab2d4f1f7c2aebb Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From c667ee02de74686601d20b6355fed57269541b07 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Mon, 21 Dec 2026 11:34:35 +0000
-Subject: [PATCH 15/20] Let the mock simulate several printers, each with its
+Subject: [PATCH 15/22] Let the mock simulate several printers, each with its
  own roll
 
 SUPVAN_MOCK_PRINTERS=N (1-8) offers N simulated printers (mock://t50-001...,
@@ -75,7 +75,7 @@ index e037d57..f7ca738 100644
  
          // USB reads the printer's serial over RETURN_MAT; BT and BLE take the
 diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
-index cbe5975..8b81e74 100644
+index 4de2fca..c551837 100644
 --- a/crates/supvan-app/src/job.rs
 +++ b/crates/supvan-app/src/job.rs
 @@ -520,7 +520,7 @@ impl KsJob {

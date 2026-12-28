@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Where the memory of this VM goes, and how far each part is from its floor.
 
-Run as root on the VM:  python3 /opt/labelwerk/tools/memreport.py
+Run as root on the VM:  python3 /opt/stickerbox/tools/memreport.py
 Changes nothing; only reads /proc and /sys.
 """
 import os
@@ -15,7 +15,7 @@ MB = 1024 * 1024
 # Measured floors for this project's services (MB, resident, idle; also what
 # they return to after heavy work with the allocator settings in the units).
 OWN = {
-    "labelwerk.service": (45, "Python 11 + Flask 19 + Pillow/app 15"),
+    "stickerbox.service": (45, "Python 11 + Flask 19 + Pillow/app 15"),
     "supvan-printer-app.service": (12, "Rust binary, Bluetooth, IPP server"),
 }
 # Services that often come with a Debian install but this VM doesn't need.

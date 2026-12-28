@@ -1,9 +1,9 @@
-From c037ed6a100f521765ea9d2dbe78362272d46142 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 4a036dfcc74bed1e519d789287d50f70e010c2c9 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Sun, 20 Dec 2026 10:31:21 +0000
-Subject: [PATCH 11/20] Tell how far a canceled job got
+Subject: [PATCH 11/22] Tell how far a canceled job got
 
-A client that sends several prints as one job (Labelwerk joins
+A client that sends several prints as one job (Stickerbox joins
 waiting prints into one continuous run) needs to know, when one of them
 is canceled, which labels of the run came out - to count the prints
 before it as printed and continue the rest.
@@ -21,7 +21,7 @@ its simulated duration.
  2 files changed, 40 insertions(+), 7 deletions(-)
 
 diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
-index 05eee44..e650f1c 100644
+index 88a7dfd..378d775 100644
 --- a/crates/supvan-app/src/info.rs
 +++ b/crates/supvan-app/src/info.rs
 @@ -236,8 +236,9 @@ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {

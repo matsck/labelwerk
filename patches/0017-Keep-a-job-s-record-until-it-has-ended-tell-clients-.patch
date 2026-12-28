@@ -1,7 +1,7 @@
-From a1be5a3cb0a207c1bd71832c8908e797086fce86 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 68f75123cfa82c3ef486c4001b5e5671ff3b06fd Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 25 Dec 2026 16:36:35 +0000
-Subject: [PATCH 17/20] Keep a job's record until it has ended; tell clients
+Subject: [PATCH 17/22] Keep a job's record until it has ended; tell clients
  when the service restarted
 
 Resume, skip and lead-in bookkeeping used to be cleared all at once when
@@ -26,7 +26,7 @@ change knows that every job it sent before is gone.
  3 files changed, 183 insertions(+), 34 deletions(-)
 
 diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
-index 48702b0..d7d7d4b 100644
+index f1563c2..c2eb696 100644
 --- a/crates/supvan-app/src/info.rs
 +++ b/crates/supvan-app/src/info.rs
 @@ -172,7 +172,7 @@ pub fn needs_details(printer: &str) -> bool {
@@ -99,7 +99,7 @@ index 9db53b9..3be4cf9 100644
                  outcome
              })
 diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
-index 8b81e74..6acc2cc 100644
+index c551837..6b6b0f9 100644
 --- a/crates/supvan-app/src/job.rs
 +++ b/crates/supvan-app/src/job.rs
 @@ -76,12 +76,15 @@ fn feed_pending(job: u32) -> bool {
@@ -240,7 +240,7 @@ index 8b81e74..6acc2cc 100644
 +}
 +
  /// Labels a client asked to leave out of a job: `(first, count)` ranges of
- /// label positions in job order (Labelwerk: the labels of a print that was
+ /// label positions in job order (Stickerbox: the labels of a print that was
 -/// cancelled out of a joined run). Bounded like PROGRESS.
 +/// cancelled out of a joined run). Bounded like PROGRESS: only ended jobs'
 +/// ranges are ever dropped.

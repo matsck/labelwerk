@@ -1,11 +1,43 @@
-# Labelwerk
+# Stickerbox
 
-A web app for printing labels on a Katasymbol / Supvan T50M Pro from any phone
-or computer on your network. It runs on a small always-on Debian machine (a VM
-is fine) that talks to the printer over Bluetooth. No vendor app or account
-needed.
+A small, self-hosted web app for Supvan / Katasymbol T50 series label printers
+(tested with the T50M Pro). Design and print labels from any phone or computer
+on your network. It runs on a little Debian machine or VM that talks to the
+printer over Bluetooth. No vendor app, no account, no cloud.
 
 ![The label designer](docs/screenshots/designer.png)
+
+## Why Stickerbox
+
+### Light
+
+Both services together use about 55 MB of RAM. It runs comfortably on a VM
+with one core and 512 MB. There is no database, no container and no Node.js:
+just a Python app from Debian's own packages and the printer driver, one small
+Rust program. Settings, templates and the queue are plain files.
+
+### Secure by default
+
+- The web app asks for a password, stored as a slow scrypt hash. After 10
+  wrong guesses a device has to wait. Scripts and Home Assistant get their
+  own keys, which you can revoke one at a time.
+- Both services run in a systemd sandbox. The web app runs as a throwaway user
+  without root and can only write to its own data folder.
+- The page loads nothing from the internet, and nothing is sent anywhere.
+- On new installs, other devices can only print through the web app, not
+  straight to the printer service.
+- Every change runs through a set of attack tests: broken and hostile
+  requests, PDFs and images, login floods. Before the first release the
+  project went through security reviews, and the findings were fixed or
+  documented. See [SECURITY.md](SECURITY.md).
+
+### One script to install
+
+No Docker. One script sets everything up on a plain Debian machine: packages,
+the printer driver, the services and the Bluetooth pairing. It shows what it
+is going to do and asks before each step, and `--check` shows the plan without
+changing anything. Run it again to update or repair. `--uninstall` removes it
+all again.
 
 ## Features
 
@@ -45,7 +77,8 @@ If you try one of these, please open an issue and say how it went.
 - A Supvan T50 series printer (see above)
 - An always-on Debian machine or VM with 512 MB RAM and about 3 GB of free
   disk space for building the driver once. With little RAM, the installer adds
-  a temporary swap file for the build.
+  a temporary swap file for the build. The Rust toolchain (about 1 GB) stays
+  installed for later updates.
 - Bluetooth the machine can use. In a VM, pass a USB Bluetooth adapter through
   to it. `bluetoothctl list` should show a controller.
 
@@ -58,8 +91,8 @@ As root on the server:
 
 ```bash
 apt update && apt install -y git
-git clone https://github.com/matsck/labelwerk.git
-cd labelwerk
+git clone https://github.com/matsck/stickerbox.git
+cd stickerbox
 ./install.sh
 ```
 
@@ -69,7 +102,7 @@ folder.
 The installer shows what is already installed and asks before each step. It
 installs the packages and Rust, builds supvan-cups (this takes a few minutes),
 sets up the services and checks that the printer is found. Pairing happens by
-itself. Everything it does is logged to `/var/log/labelwerk-install.log`.
+itself. Everything it does is logged to `/var/log/stickerbox-install.log`.
 
 On a first install it asks for a password for the web app, or makes one up
 and shows it once. Then open
@@ -79,13 +112,14 @@ label for each size under Settings > Label sizes.
 ## Update
 
 ```bash
-cd labelwerk
+cd stickerbox
 git pull
 ./install.sh
 ```
 
 Settings, templates, the queue and the printer pairing are kept. Coming from
-Label Studio (the old name)? The installer moves everything over.
+Labelwerk or Label Studio (the earlier names)? The installer moves everything
+over, and your keys keep working.
 
 ## Installer options
 
@@ -99,23 +133,24 @@ Label Studio (the old name)? The installer moves everything over.
 | `--headless` / `--web-ui` | API only, without the web interface / back |
 | `--add-printer` / `--remove-printer NAME` | Pair another printer / stop using one |
 | `--rebuild` / `--clean-build` | Build supvan-cups again / from scratch |
-| `--uninstall [--purge]` | Remove Labelwerk (`--purge`: also its data, settings and source) |
+| `--uninstall [--purge]` | Remove Stickerbox (`--purge`: also its data, settings and source) |
 
 `./install.sh --help` lists them all.
 
-## Network and security
+## Network
 
-Labelwerk uses port 80 (web app), 5353/udp (the name `labels.local`) and,
+Stickerbox uses port 80 (web app), 5353/udp (the name `labels.local`) and,
 with `--printing network`, 8631. Keep them inside your home network and don't
-forward them to the internet.
+forward them to the internet. Traffic is plain HTTP, like most devices on a
+home network.
 
-The web app asks for a password once per device. Scripts and Home Assistant
-use keys instead: Settings > Access, or `labelwerk-admin key create NAME` on
-the server. The technical reference has example requests.
+Each device logs in once. Scripts and Home Assistant use keys instead:
+Settings > Access, or `stickerbox-admin key create NAME` on the server. The
+technical reference has example requests.
 
 Printing straight from a computer's print dialog (Windows, macOS) still works,
 but it is deprecated and off on new installs. It has no login and skips the
-queue, and uploading the file in Labelwerk does the same job.
+queue, and uploading the file in Stickerbox does the same job.
 
 ## Documentation
 

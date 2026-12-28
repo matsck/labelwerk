@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Shared settings for the browser tests. tests/run_tests.sh sets them; to
 run one test by hand, start the test setup the same way and export:
 
-  LW_URL       Labelwerk, e.g. http://localhost:18080
-  LW_KEY_FILE  file with an API key (scripts use it to queue prints)
-  LW_IPP       the mock printer's IPP address (ipp://localhost:18631/ipp/print/supvan_mock)
-  LW_SHOTS     folder for screenshots (default /tmp/ls-shots)
+  SB_URL       Stickerbox, e.g. http://localhost:18080
+  SB_KEY_FILE  file with an API key (scripts use it to queue prints)
+  SB_IPP       the mock printer's IPP address (ipp://localhost:18631/ipp/print/supvan_mock)
+  SB_SHOTS     folder for screenshots (default /tmp/ls-shots)
 """
 import os
 import sys
@@ -14,21 +14,21 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
-PKG = HERE.parent.parent                       # the labelwerk package
+PKG = HERE.parent.parent                       # the stickerbox package
 APP = PKG / "app"
-ADMIN = PKG / "tools" / "labelwerk-admin"
-BASE = os.environ.get("LW_URL", "http://localhost:18080").rstrip("/")
+ADMIN = PKG / "tools" / "stickerbox-admin"
+BASE = os.environ.get("SB_URL", "http://localhost:18080").rstrip("/")
 HOST = urlsplit(BASE).hostname or "localhost"
 PORT = urlsplit(BASE).port or 80
-IPP = os.environ.get("LW_IPP", "ipp://localhost:18631/ipp/print/supvan_mock")
-SHOTS = Path(os.environ.get("LW_SHOTS", "/tmp/ls-shots"))
+IPP = os.environ.get("SB_IPP", "ipp://localhost:18631/ipp/print/supvan_mock")
+SHOTS = Path(os.environ.get("SB_SHOTS", "/tmp/ls-shots"))
 SHOTS.mkdir(parents=True, exist_ok=True)
-FIXTURES = Path(os.environ.get("LW_FIXTURES", "/tmp/ls-fixtures"))
+FIXTURES = Path(os.environ.get("SB_FIXTURES", "/tmp/ls-fixtures"))
 sys.path.insert(0, str(APP))
 
 
 def key() -> str:
-    return Path(os.environ.get("LW_KEY_FILE", "/tmp/lw-state/test.key")).read_text().strip()
+    return Path(os.environ.get("SB_KEY_FILE", "/tmp/sb-state/test.key")).read_text().strip()
 
 
 def fixture(name: str) -> str:

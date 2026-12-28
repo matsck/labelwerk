@@ -1,5 +1,5 @@
-From 4c231335732c8db605cd400b87b3594b303ef7d6 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From e44941b3cd831890d33c0b2250ae3586745b76d4 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 25 Dec 2026 18:16:44 +0000
 Subject: [PATCH 21/22] Guard the IPP port against requests from web pages;
  media form off by default

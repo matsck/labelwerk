@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Throw hostile and malformed documents at a (mock) supvan-printer-app.
 
 Every case must end with the server still answering, the job in a terminal

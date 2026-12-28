@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 from common import ADMIN, BASE, HOST, IPP, PORT, SHOTS, fixture, key, check, finish  # noqa: F401
 import asyncio
 from playwright.async_api import async_playwright
@@ -54,7 +54,11 @@ async def run(b, name, vp, mobile):
           raced == "n-to" and normal == "TEXTAREA", f"{raced} / {normal}")
     for _ in range(2):      # take the two extra QR codes back
         await page.click("#undo")
-    check(f"{name}: ... and undo takes them back", await page.locator("#layers li").count() == 2)
+    layers = await page.locator("#layers li").all_inner_texts()
+    check(f"{name}: ... and undo takes them back, and only them (the QR code keeps its text)",
+          len(layers) == 2 and any("spool-{N}" in t for t in layers), str(layers))
+    await page.locator("#layers li", has_text="QR").first.click()       # select the QR code again for the picture
+    await page.wait_for_timeout(200)
     await page.screenshot(path=SHOTS / f"{name}-1-design.png", full_page=mobile)
     if name == "desktop":
         before = api_labels()
@@ -79,7 +83,7 @@ async def run(b, name, vp, mobile):
     await page.click('[data-tab="settings"]'); await page.wait_for_timeout(600)
     await page.screenshot(path=SHOTS / f"{name}-6-settings.png", full_page=mobile)
     await page.click("#help-btn"); await page.wait_for_timeout(600)
-    check(f"{name}: help opens with the user guide", "Labelwerk" in (await page.text_content("#help-body") or ""))
+    check(f"{name}: help opens with the user guide", "Stickerbox" in (await page.text_content("#help-body") or ""))
     await page.screenshot(path=SHOTS / f"{name}-7-help.png")
     ERRS.extend(errs)
     await ctx.close()

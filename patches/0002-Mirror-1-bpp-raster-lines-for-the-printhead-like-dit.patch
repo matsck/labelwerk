@@ -1,7 +1,7 @@
-From bd5bdc7f1963e0023e15f69064c4955f48b543f1 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 98effe7330c6c99beed3da5b217b89229309f8bd Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 18:21:54 +0000
-Subject: [PATCH 02/20] Mirror 1 bpp raster lines for the printhead like
+Subject: [PATCH 02/22] Mirror 1 bpp raster lines for the printhead like
  dithered lines
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

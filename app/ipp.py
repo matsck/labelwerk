@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Minimal IPP/1.1 client: just enough to talk to supvan-cups.
 
 Encodes Get-Printer-Attributes, Print-Job, Get-Job-Attributes, Get-Jobs and Cancel-Job
@@ -227,7 +227,7 @@ def get_printer_attributes(printer_uri: str, names: list[str], timeout: float = 
     body = _request(
         GET_PRINTER_ATTRIBUTES,
         printer_uri,
-        [(NAME, "requesting-user-name", "labelwerk"), (KEYWORD, "requested-attributes", names)],
+        [(NAME, "requesting-user-name", "stickerbox"), (KEYWORD, "requested-attributes", names)],
     )
     return _post(printer_uri, body, timeout)[1]
 
@@ -238,7 +238,7 @@ def print_job(printer_uri: str, document: bytes, job_name: str, fmt: str = "imag
         PRINT_JOB,
         printer_uri,
         [
-            (NAME, "requesting-user-name", "labelwerk"),
+            (NAME, "requesting-user-name", "stickerbox"),
             (NAME, "job-name", job_name[:200] or "label"),
             (MIME, "document-format", fmt),
         ],
@@ -256,7 +256,7 @@ def get_job(printer_uri: str, job_id: int, timeout: float = 5) -> dict:
         printer_uri,
         [
             (INTEGER, "job-id", job_id),
-            (NAME, "requesting-user-name", "labelwerk"),
+            (NAME, "requesting-user-name", "stickerbox"),
             (KEYWORD, "requested-attributes",
              ["job-state", "job-state-reasons", "job-state-message", "time-at-creation",
               "job-name", "job-originating-user-name"]),
@@ -287,7 +287,7 @@ def get_jobs(printer_uri: str, timeout: float = 5) -> list[dict]:
         GET_JOBS,
         printer_uri,
         [
-            (NAME, "requesting-user-name", "labelwerk"),
+            (NAME, "requesting-user-name", "stickerbox"),
             (KEYWORD, "which-jobs", "not-completed"),
             (KEYWORD, "requested-attributes",
              ["job-id", "job-state", "job-state-reasons", "job-state-message",
@@ -303,6 +303,6 @@ def cancel_job(printer_uri: str, job_id: int, timeout: float = 5) -> None:
     body = _request(
         CANCEL_JOB,
         printer_uri,
-        [(INTEGER, "job-id", job_id), (NAME, "requesting-user-name", "labelwerk")],
+        [(INTEGER, "job-id", job_id), (NAME, "requesting-user-name", "stickerbox")],
     )
     _post(printer_uri, body, timeout)

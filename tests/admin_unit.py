@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""labelwerk-admin and the data folder (needs root; skipped otherwise).
+# Copyright (C) 2026 the Stickerbox authors
+"""stickerbox-admin and the data folder (needs root; skipped otherwise).
 
 The data folder belongs to the web app's service user. If the web app were
 taken over, the attacker could plant links there (auth.lock -> /etc/shadow);
@@ -10,7 +10,7 @@ import json, os, pwd, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ADMIN = [sys.executable, str(HERE.parent / "tools" / "labelwerk-admin")]
+ADMIN = [sys.executable, str(HERE.parent / "tools" / "stickerbox-admin")]
 ok = []
 
 
@@ -25,11 +25,11 @@ if os.geteuid() != 0:
     sys.exit(0)
 
 nobody = pwd.getpwnam("nobody")
-work = Path(tempfile.mkdtemp(prefix="lw-admin."))
+work = Path(tempfile.mkdtemp(prefix="sb-admin."))
 os.chmod(work, 0o755)
 private = work / "private"            # like /var/lib/private: root only
 private.mkdir(mode=0o700)
-state = private / "labelwerk"
+state = private / "stickerbox"
 state.mkdir()
 os.chown(state, nobody.pw_uid, nobody.pw_gid)
 victims = {}
@@ -74,7 +74,7 @@ check("links planted in the data folder: the root tool leaves the files they poi
       untouched, " ".join(f"{n}:{v.stat().st_uid}" for n, v in victims.items()))
 aj = state / "auth.json"
 check("... and still does its job (as the folder's owner, through the root-only parent folder)",
-      r1.returncode == 0 and r1.stdout.strip().splitlines()[-1].startswith("lw_") and aj.is_file()
+      r1.returncode == 0 and r1.stdout.strip().splitlines()[-1].startswith("sb_") and aj.is_file()
       and not aj.is_symlink() and aj.stat().st_uid == nobody.pw_uid and r2.returncode == 0,
       (r1.stderr + r2.stderr).strip()[-120:])
 

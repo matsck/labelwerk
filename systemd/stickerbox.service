@@ -1,25 +1,25 @@
 [Unit]
-Description=Labelwerk (web label designer for the T50M Pro)
-Documentation=file:///opt/labelwerk/app/docs/technical.md
+Description=Stickerbox (web label designer for the T50M Pro)
+Documentation=file:///opt/stickerbox/app/docs/technical.md
 After=network-online.target supvan-printer-app.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /opt/labelwerk/app/labelwerk.py
-Environment=LABELWERK_PORT=80
-EnvironmentFile=-/etc/default/labelwerk
+ExecStart=/usr/bin/python3 /opt/stickerbox/app/stickerbox.py
+Environment=STICKERBOX_PORT=80
+EnvironmentFile=-/etc/default/stickerbox
 # Memory: fewer allocator pools, and large buffers (label images, print
 # documents) straight back to the system when freed. Without these the
-# process stays at its peak after a big print (measured: Labelwerk 245 MB
+# process stays at its peak after a big print (measured: Stickerbox 245 MB
 # instead of 45 MB, supvan-cups 19 MB instead of 11 MB).
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072
 Restart=on-failure
 RestartSec=3
 
-# Runs as a throwaway system user; data lives in /var/lib/labelwerk.
+# Runs as a throwaway system user; data lives in /var/lib/stickerbox.
 DynamicUser=yes
-StateDirectory=labelwerk
+StateDirectory=stickerbox
 UMask=0077
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

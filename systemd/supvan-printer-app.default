@@ -2,7 +2,7 @@
 # After changing: systemctl restart supvan-printer-app
 
 # Turn sheet-sized pages (Windows' A4) before fitting them onto the label.
-# 0, 90, 180 or 270. Label-sized pages (Labelwerk) are never rotated.
+# 0, 90, 180 or 270. Label-sized pages (Stickerbox) are never rotated.
 SUPVAN_ROTATE=0
 
 # Trim-and-fit pages wider than the printhead: auto (default), always, off.
@@ -31,8 +31,8 @@ SUPVAN_ROTATE=0
 
 # Who can print through the printer server (IPP, port 8631). Unset: every
 # device on the network (the Windows/macOS print dialog), without a login.
-# Printing from print dialogs is deprecated: Labelwerk's upload replaces it.
-# 127.0.0.1: this machine only (Labelwerk, Home Assistant through it) -
+# Printing from print dialogs is deprecated: Stickerbox's upload replaces it.
+# 127.0.0.1: this machine only (Stickerbox, Home Assistant through it) -
 # the printer is then not announced on the network either.
 # install.sh --printing network|local sets this.
 #SUPVAN_HOST=127.0.0.1
@@ -44,7 +44,7 @@ SUPVAN_ROTATE=0
 # Printers to leave alone: not paired, not added, and forgotten if they
 # were (comma-separated printer names as in /ipp/print/NAME, Bluetooth
 # names or addresses). Every Supvan printer in range is used otherwise.
-# labelwerk-admin printer remove|add (install.sh --remove-printer|--add-printer) sets this.
+# stickerbox-admin printer remove|add (install.sh --remove-printer|--add-printer) sets this.
 #SUPVAN_IGNORE=
 
 # Host names the printer server answers to, besides IP addresses, names
@@ -58,7 +58,7 @@ SUPVAN_ROTATE=0
 # blank RFID tags. Off; 1 = on (posts accepted only from that page itself).
 #SUPVAN_MEDIA_FORM=0
 
-# Port of the printer details for Labelwerk, on 127.0.0.1 only (0 = off).
+# Port of the printer details for Stickerbox, on 127.0.0.1 only (0 = off).
 #SUPVAN_INFO_PORT=8632
 
 # Log what happens per page and label (keep this on: troubleshooting needs it).

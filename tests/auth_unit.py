@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Access rules that need no server: keys made while the login is off, setup
 staying closed until a decision is made, and the failed-attempt limits."""
 import json, subprocess, sys, tempfile, time
@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "app"))
 import auth  # noqa: E402
 
-ADMIN = [sys.executable, str(HERE.parent / "tools" / "labelwerk-admin")]
+ADMIN = [sys.executable, str(HERE.parent / "tools" / "stickerbox-admin")]
 ok = []
 
 
@@ -24,7 +24,7 @@ def admin(state, *args, stdin=None):
 
 
 # ---- setup stays closed --------------------------------------------------------
-d = Path(tempfile.mkdtemp(prefix="lw-auth."))
+d = Path(tempfile.mkdtemp(prefix="sb-auth."))
 r = admin(d, "setup")
 st = auth.Store(d)
 data = st.current()

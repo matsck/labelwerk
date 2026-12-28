@@ -1,7 +1,7 @@
-From 33299777f5c045823f3faaa5b7871fdebb5c1b95 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 9127c52ff0bedb047e8aa60246a074b20ae431e9 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 19:01:47 +0000
-Subject: [PATCH 03/20] Print all labels of a job in one printer run
+Subject: [PATCH 03/22] Print all labels of a job in one printer run
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit

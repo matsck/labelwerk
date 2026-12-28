@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Who may use the API: keys for programs, sessions for browsers.
 
 Every API request needs one of:
 
-- a key (``Authorization: Bearer lw_…``; keys made before the rename to
-  Labelwerk start with ``ls_`` and keep working) — for programs such as Home
-  Assistant; created in Settings → Access or with ``labelwerk-admin``;
-- a session cookie (``lw_session``) — what a browser gets by logging in with
+- a key (``Authorization: Bearer sb_…``; keys made under the earlier names
+  start with ``lw_`` (Labelwerk) or ``ls_`` (Label Studio) and keep working) — for programs such as Home
+  Assistant; created in Settings → Access or with ``stickerbox-admin``;
+- a session cookie (``sb_session``) — what a browser gets by logging in with
   the password, or, with login switched off, simply by opening the app (an
   "open" session, allowed by the passwordless-access key (kind "app") that
   install.sh enrolls; revoking that key or switching login on ends them).
@@ -34,8 +34,8 @@ import time
 from collections import deque
 from pathlib import Path
 
-KEY_PREFIX = "lw_"
-OLD_KEY_PREFIXES = ("ls_",)   # keys made when this was called Label Studio
+KEY_PREFIX = "sb_"
+OLD_KEY_PREFIXES = ("lw_", "ls_")   # keys made when this was called Labelwerk / Label Studio
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,120}$")
 NAME_RE = re.compile(r"[^\w .,:()@/+\u00b7-]", re.UNICODE)
 MAX_KEYS = 50
@@ -391,7 +391,7 @@ class Store:
             if k is None:
                 raise AuthError("No such key.")
             if k["kind"] == "app" and not allow_app:
-                raise AuthError("The passwordless-access key can only be changed in the terminal (labelwerk-admin).")
+                raise AuthError("The passwordless-access key can only be changed in the terminal (stickerbox-admin).")
             d["keys"].remove(k)
             return k
         return self.change(fn)

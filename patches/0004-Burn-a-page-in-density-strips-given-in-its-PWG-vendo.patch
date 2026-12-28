@@ -1,7 +1,7 @@
-From ced3f92a101fd9c471fe51cc4f6c21d7c6bff92e Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 367419f7b612593573c82bb962cd374a2c2c4b70 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 19:39:52 +0000
-Subject: [PATCH 04/20] Burn a page in density strips given in its PWG vendor
+Subject: [PATCH 04/22] Burn a page in density strips given in its PWG vendor
  data
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

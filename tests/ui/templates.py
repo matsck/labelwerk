@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Template export and import in the web app: Export all downloads a file;
 importing it unchanged finds nothing new; importing it with a changed design
 asks what to do with the name clash, and Keep both adds a renamed copy."""
@@ -41,8 +41,8 @@ async def main():
         d = await dl.value
         path = os.path.join(work, d.suggested_filename); await d.save_as(path)
         data = json.load(open(path))
-        check("Export all downloads a template file", d.suggested_filename.startswith("labelwerk-templates-")
-              and data["format"] == "labelwerk-templates" and data["templates"][0]["name"] == "Shelf label", d.suggested_filename)
+        check("Export all downloads a template file", d.suggested_filename.startswith("stickerbox-templates-")
+              and data["format"] == "stickerbox-templates" and data["templates"][0]["name"] == "Shelf label", d.suggested_filename)
         async with pg.expect_download() as dl:
             await pg.click("#tpl-open"); await pg.wait_for_timeout(400)
             await pg.click(".tpl button:has-text('Export')")
@@ -71,7 +71,7 @@ async def main():
         bad = os.path.join(work, "bad.json"); open(bad, "w").write("{not json")
         await pg.set_input_files("input[type=file][accept*=json]", bad); await pg.wait_for_timeout(500)
         txt = await pg.text_content("#dlg-body")
-        check("a file that isn't a template file: says so", "isn't a Labelwerk template file" in txt, txt[:80])
+        check("a file that isn't a template file: says so", "isn't a Stickerbox template file" in txt, txt[:80])
         await pg.click("#dlg-actions button")
         await b.close()
     for t in api("GET", "/api/templates"):

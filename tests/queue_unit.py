@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Print-queue cases that need exact timing, without any server: the queue
 gets a fake printer list and its IPP calls are replaced. Covers what the
 audit found: a cancel while a run is handed over, a cancel arriving as the
@@ -42,7 +42,7 @@ class Fake:
     def __init__(self):
         self.next_job = 1
         self.jobs = {}          # id -> state
-        self.owner = "labelwerk"
+        self.owner = "stickerbox"
         self.boot = 100
         self.progress = {}
         self.skips = []
@@ -91,7 +91,7 @@ class Fake:
 
 def make(fake, logs=None, directory=None):
     ipp.print_job, ipp.get_job, ipp.cancel_job = fake.print_job, fake.get_job, fake.cancel_job
-    d = Path(directory or tempfile.mkdtemp(prefix="lw-qunit."))
+    d = Path(directory or tempfile.mkdtemp(prefix="sb-qunit."))
     q = printqueue.PrintQueue(d, lambda: PRINTERS, lambda: {"mode": "printer", "run": 0},
                               log=lambda lvl, msg: (logs if logs is not None else []).append((lvl, msg)),
                               job_progress=lambda j: fake.progress.get(j),
@@ -173,7 +173,7 @@ check("cancel of a job that already completed: 'Already printed'", q.cancel(v2)[
       q.view(v2)["state"])
 
 # --- damaged entries are set aside, not deleted ------------------------------
-d = Path(tempfile.mkdtemp(prefix="lw-qunit."))
+d = Path(tempfile.mkdtemp(prefix="sb-qunit."))
 bad = d / ("0" * 32); bad.mkdir(); (bad / "item.json").write_text("{not json")
 logs = []
 q = make(Fake(), logs, d)

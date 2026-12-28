@@ -1,7 +1,7 @@
-From c34f51708b456e7510e211d38932bd0c619192a3 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 894d64e107f0744c3fba9bd86ade343455412243 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 20:49:20 +0000
-Subject: [PATCH 05/20] Resume interrupted jobs after the labels that printed;
+Subject: [PATCH 05/22] Resume interrupted jobs after the labels that printed;
  wait out an overheated printhead
 
 When a run breaks off (roll empty, lid open, printer gone) the job is held

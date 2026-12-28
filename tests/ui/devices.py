@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 from common import ADMIN, BASE, HOST, IPP, PORT, SHOTS, fixture, key, check, finish  # noqa: F401
 import asyncio
 from playwright.async_api import async_playwright
@@ -33,6 +33,15 @@ async def main():
         check("'system' follows a dark OS", await p2.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(18, 21, 20)")
         await p2.click('[data-tab="settings"]'); await p2.click('[data-theme-choice="light"]'); await p2.wait_for_timeout(200)
         check("'light' wins over a dark OS", await p2.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(244, 245, 243)")
+        # A browser that used Labelwerk or Label Studio keeps its settings (lw.* / ls.* -> sb.*).
+        for old in ("lw", "ls"):
+            p3 = await pc2.new_page(); await p3.goto(URL); await p3.wait_for_timeout(300)
+            await p3.evaluate(f"""localStorage.clear(); localStorage.setItem('{old}.device', JSON.stringify({{theme: 'dark'}}));
+                                 localStorage.setItem('{old}.tab', JSON.stringify('settings'))""")
+            await p3.reload(); await p3.wait_for_timeout(600)
+            moved = await p3.evaluate(f"[localStorage.getItem('sb.device'), localStorage.getItem('{old}.device'), document.documentElement.dataset.theme]")
+            check(f"settings saved under {old}.* are moved to sb.* and used", moved[0] and moved[1] is None and moved[2] == "dark", str(moved))
+            await p3.close()
         # snap remembered
         await cp.click('[data-tab="design"]'); await cp.uncheck("#snap"); await cp.reload(); await cp.wait_for_timeout(500)
         check("snap off is remembered after a reload, in the designer and in Settings",

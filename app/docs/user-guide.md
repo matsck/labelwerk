@@ -1,6 +1,6 @@
-# Labelwerk — user guide
+# Stickerbox — user guide
 
-Labelwerk prints labels on the label printer from any phone or computer on
+Stickerbox prints labels on the label printer from any phone or computer on
 the home network. Open it in a browser:
 
 - **http://labels.local** — Windows, Mac, iPhone, most Linux
@@ -36,7 +36,7 @@ Limits: 25 MB per file, the first 100 pages of a PDF (you're told if a file has 
 and photos into a dot pattern.
 
 **Pages that don't match the label** (e.g. A4) are never resized silently.
-Labelwerk asks, with a preview of each choice:
+Stickerbox asks, with a preview of each choice:
 
 - **Remove empty margins and fit to label** *(recommended)*
 - **Scale whole page to fit** — margins included, so everything gets smaller
@@ -97,7 +97,7 @@ remembers its label size.
 
 **Export and import.** In **Open**, **Export all** (or **Export** on one
 template) downloads a file with the templates — to keep as a backup or to
-move them to another Labelwerk. **Import…** reads such a file and first
+move them to another Stickerbox. **Import…** reads such a file and first
 shows what's in it: new templates, ones that are already here unchanged (left
 out), ones that can't be used. If an imported template has the name of an
 existing one but a different design, you choose: **Keep both** (the imported
@@ -120,7 +120,7 @@ Only for the browser you're using:
 
 ### Print darkness (shared)
 
-How dark everything from Labelwerk prints: **1** (light) to **15** (dark),
+How dark everything from Stickerbox prints: **1** (light) to **15** (dark),
 or **Printer default** (8).
 
 To find the best value: choose the roll size and press **Print darkness
@@ -142,7 +142,7 @@ roll size (width × height as you read the label).
 ## Printing from the print dialog (deprecated)
 
 **Deprecated:** this still works, but it isn't needed any more — upload the
-PDF or image in Labelwerk instead (**Batch print**, see [Printing PDFs](#printing-pdfs-batch-print)). That way the print goes
+PDF or image in Stickerbox instead (**Batch print**, see [Printing PDFs](#printing-pdfs-batch-print)). That way the print goes
 through the queue, shows a picture of each label, checks the size and needs
 the login. Printing from the print dialog gets no new features and may be
 removed in a later version.
@@ -161,17 +161,17 @@ computer:
 - **Mac, Linux** (not tested yet): it should show up under Printers (AirPrint /
   driverless); add it there, or by the address above.
 - **Phones** (not tested yet): iPhone (AirPrint) and Android may list it in
-  the share sheet's Print option. Labelwerk in the browser is easier.
+  the share sheet's Print option. Stickerbox in the browser is easier.
 
 The printer pairs with the server by itself over Bluetooth — there's nothing
-to pair on your computer or phone. Labelwerk gives better results than the
-print dialog. Programs such as Home Assistant print through Labelwerk
+to pair on your computer or phone. Stickerbox gives better results than the
+print dialog. Programs such as Home Assistant print through Stickerbox
 with a key (see the technical reference, *Printing from scripts and Home
 Assistant*).
 
 ## On your phone's home screen
 
-iPhone: open Labelwerk in Safari → Share → **Add to Home Screen**.
+iPhone: open Stickerbox in Safari → Share → **Add to Home Screen**.
 Android: Chrome menu → **Add to Home screen** / **Install app**. If an old
 shortcut shows a letter instead of the logo, the phone kept an old icon:
 remove the shortcut, on iPhone also clear the site's data (Settings → Apps →
@@ -184,8 +184,8 @@ and several printers only against simulated ones in the tests.
 
 Every label printer that's switched on near the server when the printer
 service starts is found and paired by itself. To add one: switch it on near the server and run
-`labelwerk-admin printer add` on the server (or ask whoever set it up).
-`labelwerk-admin printer remove <name>` stops using one; `printer rename
+`stickerbox-admin printer add` on the server (or ask whoever set it up).
+`stickerbox-admin printer remove <name>` stops using one; `printer rename
 <name> "Office"` gives it a friendlier name.
 
 **Settings → Printers** (shared by all devices) chooses how prints are shared out:
@@ -223,13 +223,13 @@ The printer only tells "battery low" or "on USB power" — it has no battery
 percentage, so none is shown.
 
 If a print needs more labels than are left on the roll (counting the prints
-already waiting), Labelwerk asks first. You can print anyway: when the roll
+already waiting), Stickerbox asks first. You can print anyway: when the roll
 runs out, printing waits for a new roll and then continues where it stopped.
 
 ## The log
 
 **Queue → Log** (or **Settings → Printer → Show log**) shows what happened,
-newest at the bottom, updating live: what Labelwerk did (queued, sent,
+newest at the bottom, updating live: what Stickerbox did (queued, sent,
 printed, failed, settings changed, uploads) and what the printer service
 reports (each label run, interruptions, resuming). **Problems** shows only
 warnings and errors. **Copy** or **Download** the lines to send them to
@@ -314,8 +314,8 @@ message shows "part 1 of 2" and there is a short pause between the parts.
 | A print says "Interrupted" in the queue | The printer service restarted while it printed. Check what came out, then **Retry** (prints the unfinished part again) or remove it. |
 | The queue doesn't move | Paused (orange number on the tab) → **Resume queue**. Otherwise the Queue tab says what the printer is waiting for. |
 | "The queue already holds 100 prints" | Cancel or wait for some in the Queue tab. |
-| "Labelwerk doesn't answer to the name …" | Open it by its address (IP) or `labels.local`. Another name has to be allowed first — technical reference → *Security*. |
-| "Lost track of this print" | Labelwerk itself was unreachable for a moment. The Queue tab shows what happened to the print. |
+| "Stickerbox doesn't answer to the name …" | Open it by its address (IP) or `labels.local`. Another name has to be allowed first — technical reference → *Security*. |
+| "Lost track of this print" | Stickerbox itself was unreachable for a moment. The Queue tab shows what happened to the print. |
 | "That upload has expired" | Uploads are kept 24 hours — upload again. |
 | The login screen appears | This device was signed out (from another device, a password change, or login was switched on). Log in again. |
 | "Too many failed attempts" | Wait the minutes it says; then log in with the right password. |
@@ -323,7 +323,7 @@ message shows "part 1 of 2" and there is a short pause between the parts.
 
 ## Logging in and who can use it
 
-Unless it was switched off when Labelwerk was installed, each phone or
+Unless it was switched off when Stickerbox was installed, each phone or
 computer needs the **password once**; after that it stays logged in (for
 over a year of not being used). Log out under **Settings → Access → Sign out
 this device**.
@@ -338,7 +338,7 @@ this device**.
   program right away. **Revoke** stops it. A key can print and change
   settings, but can't create keys or see the devices.
 
-Forgot the password? On the server: `labelwerk-admin password`.
+Forgot the password? On the server: `stickerbox-admin password`.
 
 After 10 wrong passwords within 10 minutes, a device has to wait until the
 oldest of them is 10 minutes old. If more than 50 wrong passwords come in from
@@ -346,15 +346,15 @@ all devices together, logging in is slowed down for everyone (one try every
 2 seconds) until it calms down; devices that are already logged in and
 programs with keys keep working.
 
-With **login off**, everyone on your network can use Labelwerk without a
+With **login off**, everyone on your network can use Stickerbox without a
 password (the Access card then says so); it is switched on and off on the
-server: `labelwerk-admin login on` or `install.sh --login on`. Keys made
+server: `stickerbox-admin login on` or `install.sh --login on`. Keys made
 while the login is off are marked "made without login" — any device could
 have made them — and are revoked when the login is switched on, unless you
 say there that you made them yourself.
 
 Printing from the Windows or Mac print dialog (deprecated) goes past
-Labelwerk and has no password — anyone on your network can print that way
+Stickerbox and has no password — anyone on your network can print that way
 (web pages can't) if it was switched on (`install.sh --printing network`).
 New installs leave it off ("local"): then the print dialog can't reach the
 printer either. Keep the server on your home or office network

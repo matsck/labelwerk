@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Queue scenarios against a mock supvan-cups that this script starts and
 kills itself: printer server restarting mid-print, printer server down,
-Labelwerk restarting with prints waiting, damaged queue files.
+Stickerbox restarting with prints waiting, damaged queue files.
 
-Uses ports 18631 (IPP), 18632 (printer details) and 18080 (Labelwerk), and
+Uses ports 18631 (IPP), 18632 (printer details) and 18080 (Stickerbox), and
 temporary folders - never the real printer server's ports. SUPVAN_BIN = path
 of the supvan-printer-app binary (default: from PATH). Both servers are
 stopped when the script ends, also when it fails."""
 import atexit, json, os, shutil, subprocess, sys, tempfile, time, http.client
 SUP = os.environ.get("SUPVAN_BIN", "supvan-printer-app")
 LSDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app")
-WORK = tempfile.mkdtemp(prefix="lw-queue.")
+WORK = tempfile.mkdtemp(prefix="sb-queue.")
 STATE, SCEN = os.path.join(WORK, "state"), os.path.join(WORK, "supvan")
 os.makedirs(STATE); os.makedirs(SCEN)
 INFO_PORT = os.environ.get("SUPVAN_INFO_PORT", "18632")
@@ -26,7 +26,7 @@ def _stop_all():
         if p.poll() is None:
             p.kill()
 # Every API request needs a key: enroll access and make one for this script.
-ADMIN = [os.sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "labelwerk-admin"),
+ADMIN = [os.sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "stickerbox-admin"),
          "--state", STATE]
 subprocess.run(ADMIN + ["setup", "--login", "off"], check=True, capture_output=True)
 KEY = subprocess.run(ADMIN + ["key", "create", "queue scenarios"], check=True, capture_output=True,
@@ -45,10 +45,10 @@ def start_sup(delay="6000", **extra):
     RUNNING.append(p)
     return p
 def start_ls():
-    env = dict(os.environ, LABELWERK_STATE=STATE, LABELWERK_PORT="18080", LABELWERK_SUPVAN_URL="http://localhost:18631",
-               LABELWERK_SUPVAN_INFO_URL=f"http://127.0.0.1:{INFO_PORT}/status.json")
-    p = subprocess.Popen([sys.executable, "labelwerk.py"], cwd=LSDIR, env=env,
-                         stdout=open(os.path.join(SCEN, "labelwerk.log"), "a"), stderr=subprocess.STDOUT)
+    env = dict(os.environ, STICKERBOX_STATE=STATE, STICKERBOX_PORT="18080", STICKERBOX_SUPVAN_URL="http://localhost:18631",
+               STICKERBOX_SUPVAN_INFO_URL=f"http://127.0.0.1:{INFO_PORT}/status.json")
+    p = subprocess.Popen([sys.executable, "stickerbox.py"], cwd=LSDIR, env=env,
+                         stdout=open(os.path.join(SCEN, "stickerbox.log"), "a"), stderr=subprocess.STDOUT)
     RUNNING.append(p)
     for _ in range(50):
         try:
@@ -88,12 +88,12 @@ sup = start_sup("500")
 s = wait_for(b, ("done", "failed"), 40)
 check("... and prints once the server is back", s["state"] == "done", s["state"])
 
-# 3. Labelwerk restarts with prints waiting -> they survive and print
+# 3. Stickerbox restarts with prints waiting -> they survive and print
 req("PUT", "/api/queue-paused", {"paused": True})
 ids = [req("POST", "/api/test-print", {"size": "40x30"})[1]["queued"]["id"] for _ in range(3)]
 ls.terminate(); ls.wait(); ls = start_ls()
 st, lst = req("GET", "/api/queue")
-check("queue + pause survive a Labelwerk restart", lst["paused"] and [i["id"] for i in lst["pending"]] == ids)
+check("queue + pause survive a Stickerbox restart", lst["paused"] and [i["id"] for i in lst["pending"]] == ids)
 req("PUT", "/api/queue-paused", {"paused": False})
 states = [wait_for(i, ("done", "failed"), 40)["state"] for i in ids]
 check("... and print in order after resuming", states == ["done"] * 3, str(states))

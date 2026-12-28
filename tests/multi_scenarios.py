@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Several printers: three simulated printers (patch 15) with a 40x30 roll,
 a 50x80 roll and an untagged roll. Per-printer queues in parallel, the shared
 queue (routing by roll size, runs of a few labels, nothing to a printer whose
 size isn't confirmed), roll sizes confirmed by hand and forgotten, pinned test
 prints, cancelling a print spread over two printers, a removed printer.
 
-Starts and kills its own supvan-cups (SUPVAN_BIN) and Labelwerk on ports
+Starts and kills its own supvan-cups (SUPVAN_BIN) and Stickerbox on ports
 18631/18632/18080 with data in a temporary folder."""
 import base64, http.client, io, json, os, shutil, subprocess, sys, tempfile, time
 from PIL import Image
@@ -14,10 +14,10 @@ from PIL import Image
 SUP = os.environ.get("SUPVAN_BIN", "supvan-printer-app")
 HERE = os.path.dirname(os.path.abspath(__file__))
 LSDIR = os.path.join(HERE, "..", "app")
-WORK = tempfile.mkdtemp(prefix="lw-multi.")
+WORK = tempfile.mkdtemp(prefix="sb-multi.")
 STATE, SUPDIR = os.path.join(WORK, "state"), os.path.join(WORK, "supvan")
 os.makedirs(STATE); os.makedirs(SUPDIR)
-ADMIN = [sys.executable, os.path.join(HERE, "..", "tools", "labelwerk-admin"), "--state", STATE]
+ADMIN = [sys.executable, os.path.join(HERE, "..", "tools", "stickerbox-admin"), "--state", STATE]
 subprocess.run(ADMIN + ["setup", "--login", "off"], check=True, capture_output=True)
 KEY = subprocess.run(ADMIN + ["key", "create", "multi scenarios"], check=True, capture_output=True,
                      text=True).stdout.strip().splitlines()[-1]
@@ -48,11 +48,11 @@ def start_sup(delay="4000", rolls="40x30,50x80,none", **extra):
 
 
 def start_ls():
-    env = dict(os.environ, LABELWERK_STATE=STATE, LABELWERK_PORT="18080",
-               LABELWERK_SUPVAN_URL="http://localhost:18631",
-               LABELWERK_SUPVAN_INFO_URL="http://127.0.0.1:18632/status.json")
-    p = subprocess.Popen([sys.executable, "labelwerk.py"], cwd=LSDIR, env=env,
-                         stdout=open(os.path.join(WORK, "labelwerk.log"), "a"), stderr=subprocess.STDOUT)
+    env = dict(os.environ, STICKERBOX_STATE=STATE, STICKERBOX_PORT="18080",
+               STICKERBOX_SUPVAN_URL="http://localhost:18631",
+               STICKERBOX_SUPVAN_INFO_URL="http://127.0.0.1:18632/status.json")
+    p = subprocess.Popen([sys.executable, "stickerbox.py"], cwd=LSDIR, env=env,
+                         stdout=open(os.path.join(WORK, "stickerbox.log"), "a"), stderr=subprocess.STDOUT)
     for _ in range(50):
         try:
             req("GET", "/api/auth/status"); return p
@@ -124,14 +124,14 @@ try:
     check("status: one printer on top (?printer=), all of them listed",
           st["printer"] == P2 and len(st["printers"]) == 3 and st["shared"] is False, st.get("printer"))
 
-    env = dict(os.environ, LABELWERK_SUPVAN_URL="http://localhost:18631",
-               LABELWERK_SUPVAN_INFO_URL="http://127.0.0.1:18632/status.json")
+    env = dict(os.environ, STICKERBOX_SUPVAN_URL="http://localhost:18631",
+               STICKERBOX_SUPVAN_INFO_URL="http://127.0.0.1:18632/status.json")
     out = subprocess.run(ADMIN + ["printer", "rename", P2, "Shelf <i>printer</i>"], capture_output=True, text=True, env=env)
     lst = subprocess.run(ADMIN + ["printer", "list"], capture_output=True, text=True, env=env).stdout
     time.sleep(1.6)
-    check("labelwerk-admin printer rename: the app shows the new name (markup removed)",
+    check("stickerbox-admin printer rename: the app shows the new name (markup removed)",
           out.returncode == 0 and printers()[P2]["label"] == "Shelf iprinter/i", printers()[P2]["label"])
-    check("labelwerk-admin printer list: all three, with roll sizes", all(n in lst for n in (P1, P2, P3))
+    check("stickerbox-admin printer list: all three, with roll sizes", all(n in lst for n in (P1, P2, P3))
           and "50x80 (reported)" in lst and "unknown" in lst, lst[:200])
     subprocess.run(ADMIN + ["printer", "rename", P2, ""], capture_output=True, env=env)
     time.sleep(1.6)
@@ -246,10 +246,10 @@ try:
     with open(envfile, "w") as fh:
         fh.write("RUST_LOG=info\n#SUPVAN_IGNORE=\n")
     out = subprocess.run(ADMIN + ["printer", "remove", P3, "--no-restart", "--supvan-env", envfile],
-                         capture_output=True, text=True, env=dict(os.environ, LABELWERK_SUPVAN_URL="http://localhost:18631",
-                         LABELWERK_SUPVAN_INFO_URL="http://127.0.0.1:18632/status.json"))
+                         capture_output=True, text=True, env=dict(os.environ, STICKERBOX_SUPVAN_URL="http://localhost:18631",
+                         STICKERBOX_SUPVAN_INFO_URL="http://127.0.0.1:18632/status.json"))
     ignore = [l.split("=", 1)[1] for l in open(envfile).read().splitlines() if l.startswith("SUPVAN_IGNORE=")]
-    check("labelwerk-admin printer remove: puts it on the ignore list", out.returncode == 0 and ignore == [P3],
+    check("stickerbox-admin printer remove: puts it on the ignore list", out.returncode == 0 and ignore == [P3],
           out.stdout.strip()[-80:] + out.stderr.strip()[-80:])
     sup.kill(); sup.wait(); sup = start_sup(SUPVAN_IGNORE=ignore[0] if ignore else "")
     req("PUT", "/api/queue-paused", {"paused": False})

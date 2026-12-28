@@ -5,7 +5,7 @@ issue first so we can agree on the approach.
 
 ## Ground rules
 
-- Labelwerk must stay hard to break: every value from a request is checked
+- Stickerbox must stay hard to break: every value from a request is checked
   (see `app/guard.py`) before use, and malformed input gives a 4xx answer,
   never a 500. New endpoints follow the same pattern.
 - It runs on Debian packages only (no pip at runtime) and on small machines:
@@ -26,7 +26,7 @@ pip install playwright && playwright install --with-deps chromium     # browser 
 
 # supvan-cups with this project's patches (needs Rust 1.88+):
 git clone https://github.com/heeen/supvan-cups /tmp/supvan-cups
-git -C /tmp/supvan-cups checkout -b labelwerk 908430b89a7fa5bb6298155e1074b8af306ef5a0
+git -C /tmp/supvan-cups checkout -b stickerbox 908430b89a7fa5bb6298155e1074b8af306ef5a0
 git -C /tmp/supvan-cups am "$PWD"/patches/0*.patch
 cargo build --release --locked --manifest-path /tmp/supvan-cups/Cargo.toml
 
@@ -35,7 +35,7 @@ SUPVAN_CLONE=/tmp/supvan-cups  tests/run_tests.sh      # or: installer unit queu
 ```
 
 The suites use their own ports (18080, 18631, 18632) and temporary folders, so
-they are safe to run on a machine with Labelwerk installed. `tests/admin_unit.py`
+they are safe to run on a machine with Stickerbox installed. `tests/admin_unit.py`
 needs root (it plants files as another user); without root it is skipped.
 GitHub Actions runs all suites on every push (`.github/workflows/tests.yml`).
 

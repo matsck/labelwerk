@@ -1,7 +1,7 @@
-From 8fde3467c87b28651135402884cf395bd212097f Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 9f94279614274a895f6d69abde534a95d75b9afc Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Sun, 20 Dec 2026 11:00:13 +0000
-Subject: [PATCH 13/20] Give the mock a real-looking roll tag; stop two log
+Subject: [PATCH 13/22] Give the mock a real-looking roll tag; stop two log
  tests racing
 
 The mock roll now has a hex tag ID and code and a product number, shaped
@@ -18,7 +18,7 @@ doesn't acknowledge PAPER_SKIP, like the other unimplemented commands.)
  2 files changed, 9 insertions(+), 2 deletions(-)
 
 diff --git a/crates/supvan-app/src/logbuf.rs b/crates/supvan-app/src/logbuf.rs
-index 004d6e3..aa9c2f6 100644
+index b932536..a60656f 100644
 --- a/crates/supvan-app/src/logbuf.rs
 +++ b/crates/supvan-app/src/logbuf.rs
 @@ -147,8 +147,12 @@ pub fn init() {

@@ -1,7 +1,7 @@
-From 2028708fd1a37b05c1ddd15402b62c39c6821db9 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From d8a5b4cf74c4074337917f3b99c2c523d66555cb Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 22:35:34 +0000
-Subject: [PATCH 08/20] Stop a run when its job is canceled
+Subject: [PATCH 08/22] Stop a run when its job is canceled
 
 Cancel-Job only set the job's cancel flag, which the framework checks
 between retries; a run in progress went on to its last label. The run now

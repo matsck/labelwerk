@@ -1,11 +1,11 @@
-From af20766f3b075e2699ae1d5c7f3033e931b95e97 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From cf401c096ad35fb5dcb8eca75596e40f634a6239 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Sun, 20 Dec 2026 21:38:06 +0000
-Subject: [PATCH 14/20] Don't announce the printer when it listens on this
+Subject: [PATCH 14/22] Don't announce the printer when it listens on this
  machine only
 
 With SUPVAN_HOST=127.0.0.1 (or ::1, localhost) nothing on the network can
-reach the printer - only local clients such as Labelwerk - but the
+reach the printer - only local clients such as Stickerbox - but the
 DNS-SD advert still went out on every interface, so Windows and macOS
 offered a printer they couldn't print to. Advertise only when the listen
 address isn't a loopback one.

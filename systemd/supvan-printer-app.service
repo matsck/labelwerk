@@ -8,7 +8,7 @@ ExecStart=/usr/bin/supvan-printer-app
 EnvironmentFile=-/etc/default/supvan-printer-app
 # Memory: fewer allocator pools, and large buffers (label images, print
 # documents) straight back to the system when freed. Without these the
-# process stays at its peak after a big print (measured: Labelwerk 245 MB
+# process stays at its peak after a big print (measured: Stickerbox 245 MB
 # instead of 45 MB, supvan-cups 19 MB instead of 11 MB).
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072

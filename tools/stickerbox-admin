@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""labelwerk-admin - manage access and printers of Labelwerk, from the terminal.
+# Copyright (C) 2026 the Stickerbox authors
+"""stickerbox-admin - manage access and printers of Stickerbox, from the terminal.
 
-  labelwerk-admin status              login on/off, password set, keys, devices
-  labelwerk-admin login on|off        require the password in browsers, or not
-  labelwerk-admin password            set the login password (asks twice)
-  labelwerk-admin password --generate set a random one and print it once
-  labelwerk-admin key list
-  labelwerk-admin key create NAME     print a new key once (e.g. for Home Assistant)
-  labelwerk-admin key revoke ID|NAME
-  labelwerk-admin key app             (re-)enroll the passwordless-access key
+  stickerbox-admin status              login on/off, password set, keys, devices
+  stickerbox-admin login on|off        require the password in browsers, or not
+  stickerbox-admin password            set the login password (asks twice)
+  stickerbox-admin password --generate set a random one and print it once
+  stickerbox-admin key list
+  stickerbox-admin key create NAME     print a new key once (e.g. for Home Assistant)
+  stickerbox-admin key revoke ID|NAME
+  stickerbox-admin key app             (re-)enroll the passwordless-access key
                                         (lets browsers in while login is off)
-  labelwerk-admin devices             logged-in browsers
-  labelwerk-admin devices --sign-out  sign every browser out
-  labelwerk-admin setup [--login on|off] [--password-stdin | --generate-password]
+  stickerbox-admin devices             logged-in browsers
+  stickerbox-admin devices --sign-out  sign every browser out
+  stickerbox-admin setup [--login on|off] [--password-stdin | --generate-password]
                                         what install.sh runs: passwordless-access key, login, password
-  labelwerk-admin printer list        the printers, their names and roll sizes
-  labelwerk-admin printer rename NAME "Office"   a friendly name ("" = the default)
-  labelwerk-admin printer add [NAME]  look for printers again (turn them on near the server first);
+  stickerbox-admin printer list        the printers, their names and roll sizes
+  stickerbox-admin printer rename NAME "Office"   a friendly name ("" = the default)
+  stickerbox-admin printer add [NAME]  look for printers again (turn them on near the server first);
                                         NAME: take a removed printer back
-  labelwerk-admin printer remove NAME stop using a printer: the printer server leaves it alone
+  stickerbox-admin printer remove NAME stop using a printer: the printer server leaves it alone
                                         (ignore list) and forgets it; restarts the printer server
 
 Changes take effect at once; the running service notices them. Runs as root
@@ -42,9 +42,12 @@ import printers as printerbook  # noqa: E402
 
 SUPVAN_ENV = "/etc/default/supvan-printer-app"
 def env(name: str, default: str = "") -> str:
-    """LABELWERK_<name>, else LABELSTUDIO_<name> (the name before the rename)."""
-    v = os.environ.get("LABELWERK_" + name)
-    return v if v is not None else os.environ.get("LABELSTUDIO_" + name, default)
+    """STICKERBOX_<name>, else the same under an earlier name (LABELWERK_, LABELSTUDIO_)."""
+    for prefix in ("STICKERBOX_", "LABELWERK_", "LABELSTUDIO_"):
+        v = os.environ.get(prefix + name)
+        if v is not None:
+            return v
+    return default
 
 
 SUPVAN_URL = env("SUPVAN_URL", "http://localhost:8631").rstrip("/")
@@ -105,7 +108,7 @@ def write_ignore(env: Path, names: list[str]) -> None:
             continue
         out.append(line)
     if names and not done:
-        out += ["# Printers the printer server leaves alone (labelwerk-admin printer remove/add).", new]
+        out += ["# Printers the printer server leaves alone (stickerbox-admin printer remove/add).", new]
     tmp = env.with_name(env.name + ".tmp")
     tmp.write_text("\n".join(out) + "\n")
     os.chmod(tmp, 0o644)
@@ -200,11 +203,11 @@ def generated() -> str:
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="labelwerk-admin", description=__doc__.split("\n")[0],
+    p = argparse.ArgumentParser(prog="stickerbox-admin", description=__doc__.split("\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=__doc__.split("\n\n", 1)[1].split("\n\n")[0])
-    p.add_argument("--state", default=env("STATE", "/var/lib/labelwerk"),
-                   help="data folder (default /var/lib/labelwerk)")
+    p.add_argument("--state", default=env("STATE", "/var/lib/stickerbox"),
+                   help="data folder (default /var/lib/stickerbox)")
     sub = p.add_subparsers(dest="cmd", required=True)
     st = sub.add_parser("status")
     st.add_argument("--short", action="store_true", help="one machine-readable line")
@@ -253,11 +256,11 @@ def main(argv=None) -> int:
                       f"openkeys={sum(bool(k.get('without_login')) for k in d['keys'])}")
                 return 0
             if not store.exists():
-                print(f"Not set up yet ({store.path}). Run: labelwerk-admin setup")
+                print(f"Not set up yet ({store.path}). Run: stickerbox-admin setup")
                 return 1
             print(f"Login:    {'on - browsers need the password' if d['login'] else 'off - browsers get in without a password'}")
             print(f"Password: {'set' if d['password'] else 'not set'}")
-            print(f"Passwordless-access key: {'enrolled' if app_key else 'missing (labelwerk-admin key app)'}"
+            print(f"Passwordless-access key: {'enrolled' if app_key else 'missing (stickerbox-admin key app)'}"
                   + (" - in use: login is off" if app_key and not d['login'] else " - unused while login is on" if app_key else ""))
             print(f"Keys:     {sum(k['kind'] == 'client' for k in d['keys'])}   Devices: {len(d['sessions'])}")
             return 0
@@ -267,7 +270,7 @@ def main(argv=None) -> int:
             keep = a.keep_keys
             loose = store.keys_without_login() if on else []
             if on and not store.current()["password"]:
-                sys.exit("Set a password first: labelwerk-admin password")
+                sys.exit("Set a password first: stickerbox-admin password")
             if loose and not keep and not a.revoke_keys:
                 print("These keys were made while the login was off - by any device on your network:")
                 for k in loose:
@@ -314,7 +317,7 @@ def main(argv=None) -> int:
             k = next((k for k in d["keys"] if k["id"] == target), None) \
                 or next((k for k in d["keys"] if k["name"].lower() == target.lower()), None)
             if not k:
-                sys.exit(f"No key {target!r} (see: labelwerk-admin key list)")
+                sys.exit(f"No key {target!r} (see: stickerbox-admin key list)")
             store.revoke_key(k["id"], allow_app=True)
             print(f"Revoked {k['name']}.")
             return 0
@@ -368,9 +371,9 @@ def printer_cmd(a, state: Path) -> int:
     env = Path(a.supvan_env)
     name = (a.name or "").strip()
     if a.action != "list" and a.action != "add" and not printerbook.NAME_RE.match(name):
-        sys.exit("Which printer? Give its name as in: labelwerk-admin printer list")
+        sys.exit("Which printer? Give its name as in: stickerbox-admin printer list")
     if a.action == "add" and name and not printerbook.NAME_RE.match(name):
-        sys.exit("Printer names are lower case letters, digits and _ (see: labelwerk-admin printer list)")
+        sys.exit("Printer names are lower case letters, digits and _ (see: stickerbox-admin printer list)")
     names, info = supvan_printers()
     ignored = read_ignore(env)
 
@@ -402,9 +405,9 @@ def printer_cmd(a, state: Path) -> int:
         if not names:
             print("The printer server isn't answering, so the name can't be checked; going ahead.")
         elif name not in names and name not in ignored and name not in book.current():
-            sys.exit(f"No printer {name!r} (see: labelwerk-admin printer list)")
+            sys.exit(f"No printer {name!r} (see: stickerbox-admin printer list)")
         if not confirm(f"Remove {name}? The printer server restarts; a print running now is interrupted "
-                       "(Labelwerk offers Retry).", a.yes or a.no_restart):
+                       "(Stickerbox offers Retry).", a.yes or a.no_restart):
             return 1
         if name not in ignored:
             write_ignore(env, ignored + [name])

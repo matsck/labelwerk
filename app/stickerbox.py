@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""Labelwerk — a small web app for the Supvan/Katasymbol T50M Pro.
+# Copyright (C) 2026 the Stickerbox authors
+"""Stickerbox — a small web app for the Supvan/Katasymbol T50M Pro.
 
 Designs and PDF batches are turned into exactly label-sized, 1-bit PWG raster
 pages and sent to supvan-cups (the IPP printer server on the same machine),
@@ -42,14 +42,21 @@ import raster
 APP_DIR = Path(__file__).resolve().parent
 
 
+OLD_ENV_PREFIXES = ("LABELWERK_", "LABELSTUDIO_")   # the earlier names of this project
+
+
 def env(name: str, default: str = "") -> str:
-    """Setting LABELWERK_<name> from the environment; LABELSTUDIO_<name>
-    (the name before the rename) still counts when the new one isn't set."""
-    v = os.environ.get("LABELWERK_" + name)
-    return v if v is not None else os.environ.get("LABELSTUDIO_" + name, default)
+    """Setting STICKERBOX_<name> from the environment; the same setting under
+    an earlier name (LABELWERK_, LABELSTUDIO_) still counts when the new one
+    isn't set."""
+    for prefix in ("STICKERBOX_",) + OLD_ENV_PREFIXES:
+        v = os.environ.get(prefix + name)
+        if v is not None:
+            return v
+    return default
 
 
-try:   # VERSION sits next to app/ in the package and in /opt/labelwerk
+try:   # VERSION sits next to app/ in the package and in /opt/stickerbox
     APP_VERSION = (APP_DIR.parent / "VERSION").read_text().strip()[:40] or "unknown"
 except OSError:
     APP_VERSION = "unknown"
@@ -59,8 +66,8 @@ STATE_DIR = Path(os.environ.get("STATE_DIRECTORY") or env("STATE") or APP_DIR / 
 SUPVAN_URL = env("SUPVAN_URL", "http://localhost:8631").rstrip("/")
 # Headless: no web interface, only the API (for use through Home Assistant).
 HEADLESS = env("HEADLESS").strip().lower() in ("1", "yes", "true", "on")
-HEADLESS_TEXT = ("Labelwerk runs in headless mode: the web interface is switched off and only\n"
-                 "the API answers (LABELWERK_HEADLESS=1 in /etc/default/labelwerk).\n")
+HEADLESS_TEXT = ("Stickerbox runs in headless mode: the web interface is switched off and only\n"
+                 "the API answers (STICKERBOX_HEADLESS=1 in /etc/default/stickerbox).\n")
 PRINTER_URI_OVERRIDE = env("PRINTER_URI").strip()
 # Printer details supvan-cups serves on the loopback interface (patch 9).
 SUPVAN_INFO_URL = env("SUPVAN_INFO_URL", "http://127.0.0.1:8632/status.json")
@@ -88,8 +95,8 @@ MAX_LABELS_PER_JOB = 300
 MAX_BATCH_FILES = 50
 MAX_TEMPLATES = 500
 MAX_TEMPLATE_FILE_MB = 32   # an export file (and so an import) holds at most this much
-TEMPLATE_FORMAT = "labelwerk-templates"
-OLD_TEMPLATE_FORMATS = ("labelstudio-templates",)   # files exported before the rename
+TEMPLATE_FORMAT = "stickerbox-templates"
+OLD_TEMPLATE_FORMATS = ("labelwerk-templates", "labelstudio-templates")   # files exported under the earlier names
 MAX_SIZES = 12
 IPP_PART_BYTES = 1_900_000  # supvan-cups refuses IPP requests over 2 MB; bigger prints are split
 UPLOAD_TTL_S = 24 * 3600
@@ -137,17 +144,17 @@ def _check_host():
     """Refuse requests addressed to a name other than this machine's (DNS
     rebinding — see guard.host_allowed)."""
     if not guard.host_allowed(request.host):
-        return Response(f"Labelwerk doesn't answer to the name {request.host[:100]!r}. Open it by "
+        return Response(f"Stickerbox doesn't answer to the name {request.host[:100]!r}. Open it by "
                         "its IP address or labels.local, or add the name to "
-                        "LABELWERK_ALLOWED_HOSTS.\n", status=421, mimetype="text/plain")
+                        "STICKERBOX_ALLOWED_HOSTS.\n", status=421, mimetype="text/plain")
     return None
 
 
 # ---- who may use the API (auth.py) ----------------------------------------
 AUTH = auth.Store(STATE_DIR)
 LIMITER = auth.Limiter(limit=10, window=600)
-COOKIE = "lw_session"
-OLD_COOKIE = "ls_session"   # from before the rename to Labelwerk; still read
+COOKIE = "sb_session"
+OLD_COOKIES = ("lw_session", "ls_session")   # set under the earlier names; still read
 PUBLIC_API = {"/api/auth/status", "/api/auth/login"}
 ID_PARAM_RE = re.compile(r"^[ks]_[0-9a-f]{12}$")
 
@@ -167,7 +174,7 @@ def _identify():
             if key:
                 return "key", key, False
         return None, None, True
-    token = request.cookies.get(COOKIE) or request.cookies.get(OLD_COOKIE)
+    token = request.cookies.get(COOKIE) or next((request.cookies[c] for c in OLD_COOKIES if request.cookies.get(c)), None)
     if token and not HEADLESS:            # headless: keys only
         session = AUTH.find_session(token)
         if session:
@@ -212,7 +219,8 @@ def _require_auth():
     resp.status_code = 401
     if bad == "cookie":
         resp.delete_cookie(COOKIE, path="/")
-    resp.delete_cookie(OLD_COOKIE, path="/")
+    for c in OLD_COOKIES:
+        resp.delete_cookie(c, path="/")
     return resp
 
 
@@ -271,14 +279,14 @@ def _require_app_header():
     """Block cross-site requests. A web page on another site can make a
     browser send simple POSTs (forms, text/plain) to this server, which would
     let it print or change settings. Every state-changing API call from the
-    app carries X-Labelwerk; a custom header can't be sent cross-site
+    app carries X-Stickerbox; a custom header can't be sent cross-site
     without a CORS preflight, which this server never approves."""
     if request.method in ("GET", "HEAD", "OPTIONS") or not request.path.startswith("/api/"):
         return None
     if g.get("auth") and g.auth[0] == "key":
         return None   # a key isn't sent by browsers on their own: no cross-site risk
-    if "1" not in (request.headers.get("X-Labelwerk"), request.headers.get("X-Label-Studio")):
-        return jsonify(error="Request blocked: missing X-Labelwerk header."), 403
+    if "1" not in (request.headers.get("X-Stickerbox"), request.headers.get("X-Labelwerk"), request.headers.get("X-Label-Studio")):
+        return jsonify(error="Request blocked: missing X-Stickerbox header."), 403
     return None
 
 
@@ -337,7 +345,7 @@ def _server_error(e):
                                f"{type(original).__name__}: {original}")
     if request.path.startswith("/api/"):
         return jsonify(error=f"Unexpected server error ({type(original).__name__}). "
-                             "Details: journalctl -u labelwerk"), 500
+                             "Details: journalctl -u stickerbox"), 500
     return "Internal server error", 500
 
 
@@ -897,11 +905,11 @@ def api_auth_login():
         raise
     device = auth.device_name(request.headers.get("User-Agent"))
     if not AUTH.exists():
-        raise UserError("Access isn't set up yet: run install.sh (or labelwerk-admin setup) on the server.", 503)
+        raise UserError("Access isn't set up yet: run install.sh (or stickerbox-admin setup) on the server.", 503)
     if not AUTH.current()["login"]:
         token = AUTH.open_session(device)
         if not token:
-            raise UserError("Login is off, but the passwordless-access key is missing. Run labelwerk-admin setup.", 403)
+            raise UserError("Login is off, but the passwordless-access key is missing. Run stickerbox-admin setup.", 403)
     else:
         token = AUTH.login(body.get("password") if isinstance(body, dict) else None, device)
         if not token:
@@ -920,7 +928,8 @@ def api_auth_logout():
     AUTH.end_session(session["id"])
     resp = jsonify(ok=True)
     resp.delete_cookie(COOKIE, path="/")
-    resp.delete_cookie(OLD_COOKIE, path="/")
+    for c in OLD_COOKIES:
+        resp.delete_cookie(c, path="/")
     return resp
 
 
@@ -981,7 +990,7 @@ def api_auth_key_revoke(kid: str):
 def api_auth_password():
     me = _session_only()
     if not AUTH.current()["login"] or me["kind"] != "login":
-        raise UserError("Change the password while logged in with it (login is off: use labelwerk-admin).", 403)
+        raise UserError("Change the password while logged in with it (login is off: use stickerbox-admin).", 403)
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         raise UserError("Expected the current and the new password.")
@@ -1114,7 +1123,7 @@ def api_queue():
     for p in plist:
         try:
             for j in ipp.get_jobs(p["uri"]):
-                if j["owner"] not in ("labelwerk", "labelstudio") and j["state"] in ("pending", "held", "processing", "stopped"):
+                if j["owner"] not in printqueue.OUR_OWNERS and j["state"] in ("pending", "held", "processing", "stopped"):
                     out["others"].append({**{k: j[k] for k in ("id", "state", "message", "created", "owner")},
                                           "printer": p["name"], "printer_label": p["label"]})
         except ipp.IppError:
@@ -1214,7 +1223,7 @@ def api_log():
     printer_boot = guard.whole(request.args.get("printer_boot"), "printer_boot", 0, 2**53, 0)
     lines, last = EVENTS.since(app_after)
     app_log = {"lines": lines, "last": last}
-    if app_after > last:      # the caller is ahead: Labelwerk restarted, its numbering started over
+    if app_after > last:      # the caller is ahead: Stickerbox restarted, its numbering started over
         app_log = dict(zip(("lines", "last"), EVENTS.since(0)), restarted=True)
     printer = fetch_printer_log(printer_after)
     if printer["available"] and printer_boot and printer["boot"] != printer_boot:
@@ -1795,7 +1804,7 @@ def _same(name: str) -> str:
 
 @app.get("/api/templates/export")
 def api_export_templates():
-    """Templates as one file to keep or move to another Labelwerk:
+    """Templates as one file to keep or move to another Stickerbox:
     ?ids=a,b (default: all). Ids aren't kept — an import makes its own."""
     wanted = request.args.get("ids")
     ids = None
@@ -1823,8 +1832,8 @@ def api_export_templates():
         raise UserError(f"Together these templates are more than {MAX_TEMPLATE_FILE_MB} MB "
                         "(big images?) — export fewer at a time.", 413)
     stamp = time.strftime("%Y-%m-%d")
-    filename = (f"labelwerk-templates-{stamp}.json" if len(found) != 1 else
-                "labelwerk-template-" + (re.sub(r"[^A-Za-z0-9_-]+", "-", found[0]["name"]).strip("-")[:40] or "label")
+    filename = (f"stickerbox-templates-{stamp}.json" if len(found) != 1 else
+                "stickerbox-template-" + (re.sub(r"[^A-Za-z0-9_-]+", "-", found[0]["name"]).strip("-")[:40] or "label")
                 + f"-{stamp}.json")
     EVENTS.add("info", "template", f"Exported {len(found)} template{'s' if len(found) != 1 else ''}")
     return Response(data, mimetype="application/json",
@@ -1844,12 +1853,12 @@ def api_import_templates():
     body = json_body()
     data = body.get("data")
     if not isinstance(data, dict) or data.get("format") not in (TEMPLATE_FORMAT,) + OLD_TEMPLATE_FORMATS:
-        raise UserError("That isn't a Labelwerk template file.")
+        raise UserError("That isn't a Stickerbox template file.")
     version = data.get("version")
     if not isinstance(version, int) or isinstance(version, bool) or version < 1:
         raise UserError("That template file is damaged (no version).")
     if version > 1:
-        raise UserError("That file was made by a newer Labelwerk — update this one first.")
+        raise UserError("That file was made by a newer Stickerbox — update this one first.")
     items = data.get("templates")
     if not isinstance(items, list) or not items:
         raise UserError("That file holds no templates.")

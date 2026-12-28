@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""Attack Labelwerk's HTTP API (dev setup: port 18080, LABELWERK_STATE=/tmp/ls). Every response must be a deliberate one
+# Copyright (C) 2026 the Stickerbox authors
+"""Attack Stickerbox's HTTP API (dev setup: port 18080, STICKERBOX_STATE=/tmp/ls). Every response must be a deliberate one
 (2xx/4xx with a JSON error) — never a 500, a hang or a dead server."""
 import base64, io, json, os, random, secrets, struct, subprocess, sys, time, zlib
 import http.client
@@ -12,8 +12,8 @@ results = []
 
 # Access: a key for the requests below, and a known password so the auth
 # checks can log in like a browser (the dev state is changed accordingly).
-STATE = os.environ.get("LABELWERK_STATE", "/tmp/ls")
-ADMIN = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "labelwerk-admin"),
+STATE = os.environ.get("STICKERBOX_STATE", "/tmp/ls")
+ADMIN = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "stickerbox-admin"),
          "--state", STATE]
 subprocess.run(ADMIN + ["setup"], check=True, capture_output=True)
 KEY = subprocess.run(ADMIN + ["key", "create", "fuzz"], check=True, capture_output=True, text=True).stdout.split()[-1]
@@ -25,7 +25,7 @@ subprocess.run(ADMIN + ["login", "on"], check=True, capture_output=True)
 def req(method, path, body=None, headers=None, raw=False, src=None, full=False):
     """src: a 127.0.0.x source address, so the failed-attempt limits of one
     attack group don't block the others. headers values None = leave out."""
-    h = {"X-Labelwerk": "1", "Host": f"localhost:{PORT}", "Authorization": f"Bearer {KEY}"}
+    h = {"X-Stickerbox": "1", "Host": f"localhost:{PORT}", "Authorization": f"Bearer {KEY}"}
     h.update(headers or {})
     h = {k: v for k, v in h.items() if v is not None}
     if body is not None and not raw:
@@ -122,9 +122,9 @@ s, j, d = req("GET", "/api/geometry/40x30?rotation=45"); check("geometry rotatio
 # A browser session (cookie) must carry the app header; a key needn't.
 _, _, _, r = req("POST", "/api/auth/login", {"password": PASSWORD}, headers={"Authorization": None}, full=True)
 COOKIE = (r.getheader("Set-Cookie") or "").split(";")[0]
-s, j, d = req("POST", "/api/test-print", {"size": "40x30"}, headers={"X-Labelwerk": None, "Authorization": None, "Cookie": COOKIE})
+s, j, d = req("POST", "/api/test-print", {"size": "40x30"}, headers={"X-Stickerbox": None, "Authorization": None, "Cookie": COOKIE})
 check("POST with session, without app header (CSRF)", s, j, (403,), d)
-s, j, d = req("PUT", "/api/queue-paused", {"paused": False}, headers={"X-Labelwerk": None})
+s, j, d = req("PUT", "/api/queue-paused", {"paused": False}, headers={"X-Stickerbox": None})
 check("POST with key, without app header (allowed)", s, j, (200,), d)
 for host in ["evil.example.com", "labels.local.evil.com", "attacker.com:80", "1.2.3.4.nip.io"]:
     s, j, d = req("GET", "/api/templates", headers={"Host": host})
@@ -243,7 +243,7 @@ for t in (T("Export me"), T("Other one", "B")):
 s, j, d = req("GET", "/api/templates/export")
 check("export all", s, j, (200,), d)
 exp = j if isinstance(j, dict) else {}
-results.append(exp.get("format") == "labelwerk-templates" and exp.get("version") == 1
+results.append(exp.get("format") == "stickerbox-templates" and exp.get("version") == 1
                and all("id" not in t for t in exp.get("templates", [])) and len(exp.get("templates", [])) >= 2)
 print(f"{'ok ' if results[-1] else 'BAD'} export: our format, version 1, no ids")
 s, j, d = imp(exp, check=True)
@@ -278,16 +278,16 @@ check("export one by id", s, j, (200,), d)
 results.append(len((j or {}).get("templates", [])) == 1); print(f"{'ok ' if results[-1] else 'BAD'} ... exactly that one")
 for q in ("ids=../../etc", "ids=" + "0" * 32, "ids=,,,", "ids=" + ",".join(["a" * 32] * 2000)):
     s, j, d = req("GET", f"/api/templates/export?{q}"); check(f"export {q[:30]}", s, j, (404,), d)
-bad_files = [None, [], "x", 5, {}, {"format": "other"}, {"format": "labelwerk-templates"},
-             {"format": "labelwerk-templates", "version": 2, "templates": [T("x")]},
-             {"format": "labelwerk-templates", "version": "1", "templates": [T("x")]},
-             {"format": "labelwerk-templates", "version": True, "templates": [T("x")]},
-             {"format": "labelwerk-templates", "version": 1, "templates": []},
-             {"format": "labelwerk-templates", "version": 1, "templates": "x"},
-             {"format": "labelwerk-templates", "version": 1, "templates": [T("x")] * 501}]
+bad_files = [None, [], "x", 5, {}, {"format": "other"}, {"format": "stickerbox-templates"},
+             {"format": "stickerbox-templates", "version": 2, "templates": [T("x")]},
+             {"format": "stickerbox-templates", "version": "1", "templates": [T("x")]},
+             {"format": "stickerbox-templates", "version": True, "templates": [T("x")]},
+             {"format": "stickerbox-templates", "version": 1, "templates": []},
+             {"format": "stickerbox-templates", "version": 1, "templates": "x"},
+             {"format": "stickerbox-templates", "version": 1, "templates": [T("x")] * 501}]
 for f in bad_files:
     s, j, d = imp(f, check=True); check(f"import file {json.dumps(f)[:40]}", s, j, (400,), d)
-junk = {"format": "labelwerk-templates", "version": 1, "templates": [
+junk = {"format": "stickerbox-templates", "version": 1, "templates": [
     5, None, [], {"name": ""}, {"name": "x" * 500, "size": "40x30", "elements": []},
     {"name": "badsize", "size": "999x999", "elements": []},
     {"name": "badel", "size": "40x30", "elements": [{"type": "script", "x": 1}]},
@@ -302,7 +302,7 @@ s, j, d = imp(junk, conflict="keep")
 check("import file full of junk templates (import)", s, j, (200,), d)
 stored = [t["name"] for t in req("GET", "/api/templates")[1]]
 results.append("../../etc/passwd" in stored and "<b>evil" in stored and not any("\u202e" in n for n in stored)
-               and not os.path.exists(os.path.join(os.environ.get("LABELWERK_STATE", "/tmp/ls"), "x.json")))
+               and not os.path.exists(os.path.join(os.environ.get("STICKERBOX_STATE", "/tmp/ls"), "x.json")))
 print(f"{'ok ' if results[-1] else 'BAD'} ... only the usable ones stored; names are just text (no paths, no direction overrides)")
 for v in ("all", "", 1, None, ["keep"]):
     s, j, d = imp(changed, conflict=v); check(f"import conflict={v!r}", s, j, (400,), d) if v is not None else None
@@ -314,7 +314,7 @@ for t in req("GET", "/api/templates")[1]:
     req("DELETE", f"/api/templates/{t['id']}")
 
 # ---- settings file damage ------------------------------------------------------
-sf = os.path.join(os.environ.get("LABELWERK_STATE", "/tmp/ls"), "settings.json")
+sf = os.path.join(os.environ.get("STICKERBOX_STATE", "/tmp/ls"), "settings.json")
 for content in ['{"sizes": "40x30", "rotation": [], "darkness": "x"}', "[1,2,3]", "{", "[" * 100000, '{"sizes": [1e999], "rotation": {"40x30": "abc"}}']:
     open(sf, "w").write(content)
     s, j, d = req("GET", "/api/settings"); check(f"settings.json = {content[:40]}", s, j, (200,), d)
@@ -334,7 +334,7 @@ for mode in ["both", "", None, 1, ["shared"]]:
 for run in [-1, 51, 2**70, 1.5, "5x", "", True, None]:
     s, j, d = req("PUT", "/api/settings", {"run_labels": run}); check(f"run size {run!r}", s, j, (400,), d)
 s, j, d = req("PUT", "/api/settings", {"run_labels": "5"}); check("run size '5' (numbers as text are read, like everywhere)", s, j, (200,), d)
-pf = os.path.join(os.environ.get("LABELWERK_STATE", "/tmp/ls"), "printers.json")
+pf = os.path.join(os.environ.get("STICKERBOX_STATE", "/tmp/ls"), "printers.json")
 for content in ["{", "[]", '{"printers": []}', '{"printers": {"../x": {"size": "40x30"}, "supvan_mock": {"size": "40x30;rm", "label": 5}}}',
                 '{"printers": {"supvan_mock": {"size": "40x30", "size_at": "yesterday", "label": "' + "\u202e" * 50 + '"}}}', "[" * 100000]:
     open(pf, "w").write(content)
@@ -372,9 +372,9 @@ for name, value in [("Bearer", "Bearer"), ("Bearer ", "Bearer "), ("Basic", "Bas
     except (UnicodeEncodeError, ValueError):
         s = 401   # the client library refuses to send it at all
     expect(f"bad key header: {name}", s, (401, 429))
-for name, cookie in [("random", "lw_session=" + secrets.token_urlsafe(32)), ("the key as cookie", "lw_session=" + KEY),
-                     ("10 kB cookie", "lw_session=" + "x" * 10000), ("junk", "lw_session=\x7f;;=;"),
-                     ("two cookies", f"lw_session=junk; {COOKIE}")]:
+for name, cookie in [("random", "sb_session=" + secrets.token_urlsafe(32)), ("the key as cookie", "sb_session=" + KEY),
+                     ("10 kB cookie", "sb_session=" + "x" * 10000), ("junk", "sb_session=\x7f;;=;"),
+                     ("two cookies", f"sb_session=junk; {COOKIE}")]:
     try:
         s, j, d, r = req("GET", "/api/status", headers={"Authorization": None, "Cookie": cookie}, src="127.0.0.4", full=True)
     except ValueError:
@@ -398,7 +398,7 @@ for method, path, body in [("POST", "/api/auth/keys", {"name": "more"}), ("GET",
     expect(f"key can't manage access: {method} {path}", s, (403,))
 s, j, d = req("POST", "/api/auth/keys", {"name": "temp"}, headers={"Authorization": None, "Cookie": COOKIE})
 new_key = (j or {}).get("key", "")
-expect("session creates a key", s, (200,), new_key.startswith("lw_"))
+expect("session creates a key", s, (200,), new_key.startswith("sb_"))
 s2 = req("GET", "/api/status", headers={"Authorization": f"Bearer {new_key}"})[0]
 kid = (j or {}).get("entry", {}).get("id", "")
 req("DELETE", f"/api/auth/keys/{kid}", headers={"Authorization": None, "Cookie": COOKIE})
@@ -421,39 +421,43 @@ open(af, "w").write(saved)
 s, j, d = req("POST", "/api/auth/logout", {}, headers={"Authorization": None, "Cookie": COOKIE})
 s2 = req("GET", "/api/status", headers={"Authorization": None, "Cookie": COOKIE}, src="127.0.0.10")[0]
 expect("after logout the cookie is dead", s2, (401,), s == 200)
-# ---- from before the rename (Label Studio) -------------------------------------
+# ---- from under the earlier names (Labelwerk, Label Studio) ---------------------
 import hashlib, secrets as _secrets, time as _time
-old_key = "ls_" + _secrets.token_urlsafe(32)
+for prefix, cookie_name, header, fmt, title in (("lw_", "lw_session", "X-Labelwerk", "labelwerk-templates", "Labelwerk"),
+                                                ("ls_", "ls_session", "X-Label-Studio", "labelstudio-templates", "Label Studio")):
+    old_key = prefix + _secrets.token_urlsafe(32)
+    saved = open(af).read()
+    data = json.loads(saved)
+    data["keys"].append({"id": "k_" + _secrets.token_hex(6), "hash": hashlib.sha256(old_key.encode()).hexdigest(),
+                         "kind": "client", "name": "old key", "created": _time.time(), "last_used": None})
+    open(af, "w").write(json.dumps(data))
+    s1 = req("GET", "/api/status", headers={"Authorization": f"Bearer {old_key}"}, src="127.0.0.11")[0]
+    s2 = req("PUT", "/api/queue-paused", {"paused": False}, headers={"Authorization": f"Bearer {old_key}"}, src="127.0.0.11")[0]
+    expect(f"a key made under the name {title} ({prefix}…) still works", s1, (200,), s2 == 200)
+    open(af, "w").write(saved)
+    _, _, _, r = req("POST", "/api/auth/login", {"password": PASSWORD}, headers={"Authorization": None}, full=True, src="127.0.0.12")
+    tok = (r.getheader("Set-Cookie") or "").split(";")[0].split("=", 1)[-1]
+    s2 = req("PUT", "/api/queue-paused", {"paused": False}, headers={"Authorization": None, "Cookie": f"{cookie_name}={tok}",
+             "X-Stickerbox": None, header: "1"}, src="127.0.0.12")[0]
+    expect(f"an open browser from {title} (old cookie + header)", s2, (200,), bool(tok))
+    s = req("PUT", "/api/queue-paused", {"paused": False}, headers={"Authorization": None, "Cookie": f"{cookie_name}={tok}",
+            "X-Stickerbox": None}, src="127.0.0.12")[0]
+    expect(f"... from {title}: still needs one of the headers (CSRF)", s, (403,))
+    old_file = {"format": fmt, "version": 1, "templates": [{"name": f"From {title}", "size": "40x30", "elements": []}]}
+    s, j, d = req("POST", "/api/templates/import", {"data": old_file, "check": True})
+    expect(f"template files exported from {title} can be imported", s, (200,), (j or {}).get("new") == [f"From {title}"])
 saved = open(af).read()
-data = json.loads(saved)
-data["keys"].append({"id": "k_" + _secrets.token_hex(6), "hash": hashlib.sha256(old_key.encode()).hexdigest(),
-                     "kind": "client", "name": "old key", "created": _time.time(), "last_used": None})
-open(af, "w").write(json.dumps(data))
-s1 = req("GET", "/api/status", headers={"Authorization": f"Bearer {old_key}"}, src="127.0.0.11")[0]
-s2 = req("PUT", "/api/queue-paused", {"paused": False}, headers={"Authorization": f"Bearer {old_key}"}, src="127.0.0.11")[0]
-expect("a key from before the rename (ls_…) still works", s1, (200,), s2 == 200)
 s, j, d = req("POST", "/api/auth/keys", {"name": "new"}, headers={"Authorization": None, "Cookie": COOKIE})
-expect("new keys start with lw_", s, (200, 401), True if s == 401 else str((j or {}).get("key", "")).startswith("lw_"))
+expect("new keys start with sb_", s, (200, 401), True if s == 401 else str((j or {}).get("key", "")).startswith("sb_"))
 open(af, "w").write(saved)
-_, _, _, r = req("POST", "/api/auth/login", {"password": PASSWORD}, headers={"Authorization": None}, full=True, src="127.0.0.12")
-tok = (r.getheader("Set-Cookie") or "").split(";")[0].split("=", 1)[-1]
-s2 = req("PUT", "/api/queue-paused", {"paused": False}, headers={"Authorization": None, "Cookie": f"ls_session={tok}",
-         "X-Labelwerk": None, "X-Label-Studio": "1"}, src="127.0.0.12")[0]
-expect("an open browser from before the rename (old cookie + header)", s2, (200,), bool(tok))
-s = req("PUT", "/api/queue-paused", {"paused": False}, headers={"Authorization": None, "Cookie": f"ls_session={tok}",
-        "X-Labelwerk": None}, src="127.0.0.12")[0]
-expect("... still needs one of the two headers (CSRF)", s, (403,))
-old_file = {"format": "labelstudio-templates", "version": 1, "templates": [{"name": "From before", "size": "40x30", "elements": []}]}
-s, j, d = req("POST", "/api/templates/import", {"data": old_file, "check": True})
-expect("template files exported before the rename can be imported", s, (200,), (j or {}).get("new") == ["From before"])
 
 # ---- keys made while the login is off ------------------------------------------
 # Any device on the network can make one then; they must not outlive the login
-# being switched on (labelwerk-admin asks on a terminal, revokes otherwise).
+# being switched on (stickerbox-admin asks on a terminal, revokes otherwise).
 subprocess.run(ADMIN + ["login", "off"], check=True, capture_output=True)
 _, _, _, r = req("POST", "/api/auth/login", {}, headers={"Authorization": None}, full=True, src="127.0.0.13")
 otok = (r.getheader("Set-Cookie") or "").split(";")[0].split("=", 1)[-1]
-s, j, d = req("POST", "/api/auth/keys", {"name": "from anywhere"}, headers={"Authorization": None, "Cookie": f"lw_session={otok}"},
+s, j, d = req("POST", "/api/auth/keys", {"name": "from anywhere"}, headers={"Authorization": None, "Cookie": f"sb_session={otok}"},
               src="127.0.0.13")
 open_key, flagged = (j or {}).get("key", ""), (j or {}).get("entry", {}).get("without_login")
 s1 = req("GET", "/api/status", headers={"Authorization": f"Bearer {open_key}"}, src="127.0.0.13")[0]

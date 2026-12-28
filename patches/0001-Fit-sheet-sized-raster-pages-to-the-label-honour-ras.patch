@@ -1,7 +1,7 @@
-From 76c08af3694545e18ca4c3cec060c65dddd97714 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From c0fc9167897e2c583f52b9aea6a2a34344fa080d Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 17:42:16 +0000
-Subject: [PATCH 01/20] Fit sheet-sized raster pages to the label; honour
+Subject: [PATCH 01/22] Fit sheet-sized raster pages to the label; honour
  raster polarity
 
 Two problems seen printing from the Windows IPP class driver, which

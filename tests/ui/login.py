@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 from common import ADMIN, BASE, HOST, IPP, PORT, SHOTS, fixture, key  # noqa: F401
 import os, subprocess
 from playwright.sync_api import sync_playwright
 import os
-B = BASE; S = os.environ.get("LW_STATE", "/tmp/ls-ui-auth"); A = str(ADMIN)
+B = BASE; S = os.environ.get("SB_STATE", "/tmp/ls-ui-auth"); A = str(ADMIN)
 errors = []; out = []
 def ok(name, cond): out.append(("ok  " if cond else "BAD ") + name)
 with sync_playwright() as p:
@@ -28,7 +28,7 @@ with sync_playwright() as p:
         if name == "desk":
             pg.fill(".add-key input", "Home Assistant"); pg.click(".add-key button"); pg.wait_for_timeout(900)
             key = pg.locator(".key-box").input_value()
-            ok("key shown once in dialog", key.startswith("lw_") and len(key) > 30)
+            ok("key shown once in dialog", key.startswith("sb_") and len(key) > 30)
             pg.screenshot(path=f"{SHOTS}/access-key.png")
             pg.click("#dlg-actions button[value=ok]"); pg.wait_for_timeout(600)
             ok("key listed", "Home Assistant" in acc.text_content())

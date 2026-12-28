@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 the Labelwerk authors
-/* Labelwerk — browser side.
+// Copyright (C) 2026 the Stickerbox authors
+/* Stickerbox — browser side.
  *
  * Everything on the design canvas is in printer dots (8 per mm, 203 dpi) in
  * reading orientation. The canvas shown on screen IS the print: it is drawn
@@ -14,9 +14,9 @@ const PT_TO_DOTS = 203 / 72;
 const SNAP_DOTS = 4; // 0.5 mm
 const COUNTER_RE = /\{N(?::(\d{1,2}))?\}/g;
 const FONTS = {
-  sans: '"LW Sans", "DejaVu Sans", Verdana, sans-serif',
-  serif: '"LW Serif", "DejaVu Serif", Georgia, serif',
-  mono: '"LW Mono", "DejaVu Sans Mono", Consolas, monospace',
+  sans: '"SB Sans", "DejaVu Sans", Verdana, sans-serif',
+  serif: '"SB Serif", "DejaVu Serif", Georgia, serif',
+  mono: '"SB Mono", "DejaVu Sans Mono", Consolas, monospace',
 };
 const MAX_LABELS = 300;
 
@@ -52,7 +52,7 @@ function el(tag, attrs = {}, ...children) {
 }
 
 async function api(path, opts = {}) {
-  const init = { ...opts, headers: { "X-Labelwerk": "1", ...(opts.headers || {}) } };
+  const init = { ...opts, headers: { "X-Stickerbox": "1", ...(opts.headers || {}) } };
   if (opts.json !== undefined) {
     init.body = JSON.stringify(opts.json);
     init.headers["Content-Type"] = "application/json";
@@ -63,7 +63,7 @@ async function api(path, opts = {}) {
   try {
     resp = await fetch(path, init);
   } catch (e) {
-    throw new Error("Labelwerk is not reachable. Is its server on and connected?");
+    throw new Error("Stickerbox is not reachable. Is its server on and connected?");
   }
   let data = null;
   try { data = await resp.json(); } catch { /* not JSON */ }
@@ -109,7 +109,7 @@ async function ensureLogin() {
   state.auth = st;
   if (st.logged_in) return true;
   if (!st.configured) {
-    showLogin("Access isn't set up yet. On the server, run install.sh (or labelwerk-admin setup).");
+    showLogin("Access isn't set up yet. On the server, run install.sh (or stickerbox-admin setup).");
     $("#login-password").disabled = true; $("#login-submit").disabled = true;
     return false;
   }
@@ -174,8 +174,8 @@ async function renderAccess() {
     } }));
     parts.push(row);
   } else {
-    parts.push(el("p", { class: "warn-text", text: "Login is off: anyone on your network can use Labelwerk." }));
-    parts.push(el("p", { class: "muted small", text: "Turn it on in the server's terminal: labelwerk-admin login on (or install.sh --login on)." }));
+    parts.push(el("p", { class: "warn-text", text: "Login is off: anyone on your network can use Stickerbox." }));
+    parts.push(el("p", { class: "muted small", text: "Turn it on in the server's terminal: stickerbox-admin login on (or install.sh --login on)." }));
   }
   if (st.via === "session") {
     parts.push(el("h3", { text: "Devices" }));
@@ -187,12 +187,12 @@ async function renderAccess() {
         onclick: async () => { try { await api(`/api/auth/sessions/${s.id}`, { method: "DELETE" }); } catch (e) { alertDialog("Couldn't sign out", e.message); } renderAccess(); } })))));
     if (others.length) parts.push(el("p", {}, el("button", { type: "button", class: "btn small", text: "Sign out all other devices",
       onclick: async () => {
-        if (!(await confirmDialog("Sign out all other devices?", "They need the password again to use Labelwerk.", "Sign out", true))) return;
+        if (!(await confirmDialog("Sign out all other devices?", "They need the password again to use Stickerbox.", "Sign out", true))) return;
         try { await api("/api/auth/sessions/end-others", { json: {} }); } catch (e) { alertDialog("Couldn't sign out", e.message); }
         renderAccess();
       } })));
     parts.push(el("h3", { text: "Keys for programs" }));
-    parts.push(el("p", { class: "muted small", text: "Programs such as Home Assistant use a key instead of the password. A key can use Labelwerk but not manage access." }));
+    parts.push(el("p", { class: "muted small", text: "Programs such as Home Assistant use a key instead of the password. A key can use Stickerbox but not manage access." }));
     // The passwordless-access key is never sent by anyone; it only allows
     // sessions without a password while login is off - say that instead of
     // "last used".
@@ -218,7 +218,7 @@ async function renderAccess() {
         name.value = "";
         renderAccess();
         showDialog(`Key for ${r.entry.name}`, [
-          el("p", { text: "Copy it now — it is shown only this once. Labelwerk keeps only a fingerprint of it." }),
+          el("p", { text: "Copy it now — it is shown only this once. Stickerbox keeps only a fingerprint of it." }),
           keyBox(r.key),
           el("p", { class: "muted small", text: "Programs send it as: Authorization: Bearer <key>" }),
         ], [{ label: "Done", value: "ok", primary: true }]);
@@ -241,14 +241,14 @@ const store = {
 /* Per-device preferences (this browser only; see docs: "This device"). */
 const DEVICE_DEFAULTS = { theme: "system", render: "sharp", snap: true, printer: null };
 const device = {
-  prefs: { ...DEVICE_DEFAULTS, ...store.get("lw.device", {}) },
+  prefs: { ...DEVICE_DEFAULTS, ...store.get("sb.device", {}) },
   set(key, value) {
     this.prefs[key] = value;
-    store.set("lw.device", this.prefs);
+    store.set("sb.device", this.prefs);
     this.apply();
   },
   reset() {
-    try { localStorage.removeItem("lw.device"); } catch { /* ignore */ }
+    try { localStorage.removeItem("sb.device"); } catch { /* ignore */ }
     this.prefs = { ...DEVICE_DEFAULTS };
     this.apply();
   },
@@ -743,7 +743,7 @@ function switchTab(name) {
   if (name === "design") requestAnimationFrame(() => { layoutStage(); render(); });
   if (name === "settings") renderSettings();
   queuePolling(name === "queue");
-  store.set("lw.tab", name);
+  store.set("sb.tab", name);
 }
 for (const t of $$(".tab")) t.addEventListener("click", () => switchTab(t.dataset.tab));
 
@@ -1157,16 +1157,21 @@ function commit() {
   renderLayers();
 }
 let commitTimer = null;
-function commitSoon() { clearTimeout(commitTimer); commitTimer = setTimeout(commit, 400); }
+function commitSoon() { clearTimeout(commitTimer); commitTimer = setTimeout(() => { commitTimer = null; commit(); }, 400); }
+// Typing is saved to the history a moment later. Save it now when something
+// else happens first (leaving the field, Undo, adding an element), so it stays
+// its own step: otherwise undoing the next action would undo the typing too.
+function flushCommit() { if (commitTimer) { clearTimeout(commitTimer); commitTimer = null; commit(); } }
 function restore(s) {
   state.elements = JSON.parse(s);
   lastSnap = s;
   if (!selectedEl()) state.selected = null;
   markDirty(); saveLocal(); renderProps(); renderLayers(); render();
 }
-function undo() { if (!state.undo.length) return; state.redo.push(snapshot()); restore(state.undo.pop()); }
+function undo() { flushCommit(); if (!state.undo.length) return; state.redo.push(snapshot()); restore(state.undo.pop()); }
 function redo() { if (!state.redo.length) return; state.undo.push(snapshot()); restore(state.redo.pop()); }
 $("#undo").addEventListener("click", undo);
+$("#props-body").addEventListener("focusout", flushCommit);
 $("#redo").addEventListener("click", redo);
 
 function markDirty(v = true) {
@@ -1177,7 +1182,7 @@ function markDirty(v = true) {
 }
 
 function saveLocal() {
-  store.set("lw.current", { size: state.size, elements: state.elements, tplId: state.tplId,
+  store.set("sb.current", { size: state.size, elements: state.elements, tplId: state.tplId,
     tplName: state.tplName, dirty: state.dirty });
 }
 
@@ -1207,6 +1212,7 @@ function defaults(type) {
 function addElement(type) {
   if (!state.geometry) return;
   if (type === "image") { $("#image-input").click(); return; }
+  flushCommit();
   const e = { id: uid(), ...defaults(type) };
   state.elements.push(e);
   select(e.id);
@@ -1622,7 +1628,7 @@ async function exportTemplates(ids = null, name = null) {
   const stamp = new Date().toISOString().slice(0, 10);
   const slug = name ? name.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "label" : "";
   const a = el("a", { href: URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" })),
-    download: slug ? `labelwerk-template-${slug}-${stamp}.json` : `labelwerk-templates-${stamp}.json` });
+    download: slug ? `stickerbox-template-${slug}-${stamp}.json` : `stickerbox-templates-${stamp}.json` });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   const n = data.templates.length;
@@ -1641,7 +1647,7 @@ tplFile.addEventListener("change", async () => {
   if (file.size > TEMPLATE_FILE_MB * 1024 * 1024) { alertDialog("File too large", `Template files are at most ${TEMPLATE_FILE_MB} MB.`); return; }
   let data;
   try { data = JSON.parse(await file.text()); }
-  catch { alertDialog("Not a template file", "That file isn't a Labelwerk template file."); return; }
+  catch { alertDialog("Not a template file", "That file isn't a Stickerbox template file."); return; }
   let r;
   try { r = await api("/api/templates/import", { json: { data, check: true } }); }
   catch (e) { alertDialog("Couldn't import", e.message); return; }
@@ -1750,7 +1756,7 @@ async function uploadFiles(fileList) {
         const fd = new FormData();
         fd.append("file", file);
         fd.append("size", state.size);
-        const resp = await fetch("/api/uploads", { method: "POST", body: fd, headers: { "X-Labelwerk": "1" } });
+        const resp = await fetch("/api/uploads", { method: "POST", body: fd, headers: { "X-Stickerbox": "1" } });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.error || `Upload failed (${resp.status})`);
         upload = data;
@@ -2298,7 +2304,7 @@ $("#log-copy").addEventListener("click", async () => {
 $("#log-download").addEventListener("click", () => {
   const url = URL.createObjectURL(new Blob([logText() + "\n"], { type: "text/plain" }));
   const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
-  const a = el("a", { href: url, download: `labelwerk-log-${stamp}.txt` });
+  const a = el("a", { href: url, download: `stickerbox-log-${stamp}.txt` });
   document.body.append(a);
   a.click();
   a.remove();
@@ -2353,7 +2359,7 @@ for (const b of $$("[data-doc]")) b.addEventListener("click", () => openHelp(b.d
 async function start() {
   device.apply();
   if (!(await ensureLogin())) return;
-  const saved = store.get("lw.current", null);
+  const saved = store.get("sb.current", null);
   await refreshStatus();
   const s = state.status || {};
   let size = (saved && saved.size) || s.loaded || state.sizes[0];
@@ -2368,13 +2374,13 @@ async function start() {
   renderProps();
   renderLayers();
   if (document.fonts) document.fonts.ready.then(() => render());
-  for (const f of ["LW Sans", "LW Serif", "LW Mono"]) {
+  for (const f of ["SB Sans", "SB Serif", "SB Mono"]) {
     if (document.fonts) {
       document.fonts.load(`16px "${f}"`).then(() => render()).catch(() => {});
       document.fonts.load(`bold 16px "${f}"`).then(() => render()).catch(() => {});
     }
   }
-  switchTab(store.get("lw.tab", "design"));
+  switchTab(store.get("sb.tab", "design"));
   setInterval(refreshStatus, 5000);
 }
 start();

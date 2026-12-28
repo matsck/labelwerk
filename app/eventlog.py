@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""Labelwerk's own log: what the queue and the app did, in plain words.
+# Copyright (C) 2026 the Stickerbox authors
+"""Stickerbox's own log: what the queue and the app did, in plain words.
 
 Kept in memory (the last CAPACITY lines) and appended to STATE/events.log
 (JSON lines), so it survives restarts. The file is cut back to the last

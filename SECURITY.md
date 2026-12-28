@@ -1,6 +1,6 @@
 # Security
 
-Labelwerk runs on your home network and controls a printer; its security
+Stickerbox runs on your home network and controls a printer; its security
 design is described in the technical reference (`app/docs/technical.md`,
 section *Security*), including what it deliberately does not cover.
 
@@ -21,7 +21,7 @@ unpacking the new release) and `./install.sh`.
 
 ## Scope
 
-In scope: the Labelwerk app, `install.sh`, `labelwerk-admin`, the service
+In scope: the Stickerbox app, `install.sh`, `stickerbox-admin`, the service
 files, and the supvan-cups patches in `patches/`. Problems in supvan-cups
 itself without these patches belong upstream:
 <https://github.com/heeen/supvan-cups>.

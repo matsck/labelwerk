@@ -1,7 +1,7 @@
-From 90f76a21f5521a3ef22d1932c0ba2203f8e9e996 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 742bfb97d5eadfe2978a8eaff4529911dc7f29f7 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 20:55:41 +0000
-Subject: [PATCH 06/20] Harden the IPP input paths against malformed and
+Subject: [PATCH 06/22] Harden the IPP input paths against malformed and
  hostile documents
 
 A raster document is untrusted network input, and PWG run-length coding

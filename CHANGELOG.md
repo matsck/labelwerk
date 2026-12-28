@@ -4,6 +4,27 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
+## 1.1.0 (2026-12-27)
+
+Labelwerk is now called **Stickerbox**: several other label printing projects
+already use the name Labelwerk. Everything carries the new name: the service,
+its folders, the terminal tool `stickerbox-admin`, the settings
+(`STICKERBOX_*`), new keys (`sb_…`) and the repository.
+
+- Updating moves an install over (the installer asks first), from Labelwerk or
+  Label Studio: templates, settings, queue, keys, password and the network
+  name stay. supvan-cups is built once more, as its patches carry the new
+  name.
+- `labelwerk-admin` (and `labelstudio-admin`) keep working, as do keys,
+  settings, browsers and template files from before.
+- Undo: typing in a text or QR code and then quickly adding something else
+  made both one step, so undoing the new element also undid the typing.
+  Typing is now its own step.
+- The README leads with what sets Stickerbox apart: light, secure by default,
+  one install script.
+
+Entries below are from before the rename.
+
 ## 1.0.2 (2026-12-27)
 
 - After adding a text or QR code, the cursor jumps into its text box a moment

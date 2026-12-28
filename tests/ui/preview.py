@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 from common import ADMIN, BASE, HOST, IPP, PORT, SHOTS, fixture, key, check, finish  # noqa: F401
 import base64, io, json, urllib.request
 from PIL import Image, ImageDraw, ImageFont
@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 B = BASE
 def post(path, body):
     r = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method="POST",
-        headers={"Host": HOST, "X-Labelwerk": "1", "Authorization": "Bearer " + key(), "Content-Type": "application/json"})
+        headers={"Host": HOST, "X-Stickerbox": "1", "Authorization": "Bearer " + key(), "Content-Type": "application/json"})
     return json.loads(urllib.request.urlopen(r).read())
 def png(text, w=320, h=240):
     im = Image.new("L", (w, h), 255); d = ImageDraw.Draw(im)
@@ -15,7 +15,7 @@ def png(text, w=320, h=240):
     d.rectangle((6, 6, w - 7, h - 7), outline=0, width=4); d.text((w // 2, h // 2), text, fill=0, font=f, anchor="mm")
     b = io.BytesIO(); im.save(b, "PNG"); return "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
 r = urllib.request.Request(BASE + "/api/queue-paused", data=b'{"paused": true}', method="PUT",
-    headers={"X-Labelwerk": "1", "Authorization": "Bearer " + key(), "Content-Type": "application/json"}); urllib.request.urlopen(r)
+    headers={"X-Stickerbox": "1", "Authorization": "Bearer " + key(), "Content-Type": "application/json"}); urllib.request.urlopen(r)
 post("/api/test-print", {"size": "40x30", "rotation": 0})
 post("/api/darkness-test", {"size": "50x80"})
 post("/api/print", {"size": "40x30", "name": "Spice jars", "labels": [{"png": png(t), "copies": c} for t, c in (("Cumin", 2), ("Paprika", 1), ("Oregano", 3))]})

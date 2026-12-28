@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""Labelwerk's print queue.
+# Copyright (C) 2026 the Stickerbox authors
+"""Stickerbox's print queue.
 
 Every print goes into this queue first; one worker thread hands the prints to
 supvan-cups and follows each to its end. Prints wait here — visible,
 reorderable, cancellable — while a printer is off or busy, and survive
-restarts of Labelwerk, of supvan-cups and of the whole server (they are
+restarts of Stickerbox, of supvan-cups and of the whole server (they are
 files in STATE/queue).
 
 Each printer is a lane: it prints one job at a time and, when it is free,
@@ -67,7 +67,7 @@ POLL_S = 1.0                   # follow active prints this often
 SERVER_RETRY_S = 5.0           # printer server unreachable: try again after
 LOST_AFTER_MISSES = 15         # Get-Job failures in a row before a print counts as lost
 JOB_CLOCK_SLACK_S = 60         # a job id created far from our submit time is someone else's
-OUR_OWNERS = ("labelwerk", "labelstudio")   # job owner names we send (and sent before the rename)
+OUR_OWNERS = ("stickerbox", "labelwerk", "labelstudio")   # job owner names we send (and sent under the earlier names)
 MAX_DAMAGED_KEPT = 20          # damaged queue entries set aside in queue/damaged/
 MAX_JOIN = 50                  # prints joined into one run at most
 WAIT_RECHECK_S = 5.0           # printer not ready: look again after

@@ -19,7 +19,7 @@ jobs:
       SUPVAN_BASE: 908430b89a7fa5bb6298155e1074b8af306ef5a0
       SUPVAN_CLONE: /tmp/supvan-cups
       SUPVAN_BIN: /tmp/supvan-cups/target/release/supvan-printer-app
-      LW_STRICT: "1"            # a skipped suite counts as a failure
+      SB_STRICT: "1"            # a skipped suite counts as a failure
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
 
@@ -39,7 +39,7 @@ jobs:
       - name: supvan-cups with the patches
         run: |
           git clone https://github.com/heeen/supvan-cups "$SUPVAN_CLONE"
-          git -C "$SUPVAN_CLONE" checkout -b labelwerk "$SUPVAN_BASE"
+          git -C "$SUPVAN_CLONE" checkout -b stickerbox "$SUPVAN_BASE"
           git -C "$SUPVAN_CLONE" -c user.name=ci -c user.email=ci@localhost am "$GITHUB_WORKSPACE"/patches/0*.patch
           cd "$SUPVAN_CLONE"
           cargo build --release --locked
@@ -65,7 +65,7 @@ jobs:
       # root's; make them readable for the upload.
       - name: Make the logs readable
         if: failure()
-        run: sudo chmod -R a+rX /tmp/lw-tests.* /tmp/lw-multi.* 2>/dev/null || true
+        run: sudo chmod -R a+rX /tmp/sb-tests.* /tmp/sb-multi.* 2>/dev/null || true
 
       - name: Keep the logs of a failed run
         if: failure()
@@ -73,6 +73,6 @@ jobs:
         with:
           name: test-logs
           path: |
-            /tmp/lw-tests.*
-            /tmp/lw-multi.*
+            /tmp/sb-tests.*
+            /tmp/sb-multi.*
           if-no-files-found: ignore

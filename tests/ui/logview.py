@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 from common import ADMIN, BASE, HOST, IPP, PORT, SHOTS, fixture, key, check, finish  # noqa: F401
 import asyncio, json, http.client
 from playwright.async_api import async_playwright
 def api(m, path, body=None):
     c = http.client.HTTPConnection(HOST, PORT, timeout=30)
     c.request(m, path, body=json.dumps(body).encode() if body is not None else None,
-              headers={"Host": HOST, "X-Labelwerk": "1", "Authorization": "Bearer " + key(), "Content-Type": "application/json"})
+              headers={"Host": HOST, "X-Stickerbox": "1", "Authorization": "Bearer " + key(), "Content-Type": "application/json"})
     r = c.getresponse(); d = json.loads(r.read() or b"null"); c.close(); return d
 async def main():
     errors = []
@@ -40,7 +40,7 @@ async def main():
                   f"{n_all} -> {n_after}")
             check(f"{name}: 'Problems' shows only warnings and errors", len(problems) <= n_after)
             check(f"{name}: Copy says it copied", copy_text and copy_text.strip() != "Copy", repr(copy_text))
-            check(f"{name}: Download gives the log as a file", d.suggested_filename.startswith("labelwerk-log-")
+            check(f"{name}: Download gives the log as a file", d.suggested_filename.startswith("stickerbox-log-")
                   and len(content.splitlines()) >= n_all, d.suggested_filename)
             await pg.click("#log-close"); await ctx.close()
         await b.close()

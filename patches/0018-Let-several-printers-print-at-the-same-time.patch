@@ -1,7 +1,7 @@
-From ab28b3c6b42eebd13003a80eb2413e520793ccb5 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 1b4a848729ef77e854aedec433c6b23669aa5b53 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 25 Dec 2026 16:36:54 +0000
-Subject: [PATCH 18/20] Let several printers print at the same time
+Subject: [PATCH 18/22] Let several printers print at the same time
 
 Jobs took turns through one lock for all printers, so with two printers the
 second waited for the first to finish (and a printer cooling its head held

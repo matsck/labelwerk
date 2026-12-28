@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""Input checks for Labelwerk: everything a request carries is untrusted.
+# Copyright (C) 2026 the Stickerbox authors
+"""Input checks for Stickerbox: everything a request carries is untrusted.
 
 Each helper either returns a clean value or raises ``Invalid`` with a message
 fit to show the person; the app turns that into HTTP 400. Nothing here trusts
@@ -178,7 +178,7 @@ def thumbnail(raw) -> str:
 # lets the page read it and send any header. Such requests carry the
 # attacker's domain in Host, so only names that can't be bought on the public
 # internet are served: IP addresses, single-label names, .local/.lan/.home.arpa/
-# .internal/.localdomain, this machine's own name, and LABELWERK_ALLOWED_HOSTS.
+# .internal/.localdomain, this machine's own name, and STICKERBOX_ALLOWED_HOSTS.
 
 PRIVATE_SUFFIXES = (".local", ".lan", ".home.arpa", ".internal", ".localdomain")
 
@@ -188,7 +188,8 @@ def _own_names() -> set[str]:
     for n in (socket.gethostname(), socket.getfqdn()):
         if n:
             names.add(n.lower().rstrip("."))
-    extra = os.environ.get("LABELWERK_ALLOWED_HOSTS", os.environ.get("LABELSTUDIO_ALLOWED_HOSTS", ""))
+    extra = next((os.environ[k] for k in ("STICKERBOX_ALLOWED_HOSTS", "LABELWERK_ALLOWED_HOSTS", "LABELSTUDIO_ALLOWED_HOSTS")
+                  if k in os.environ), "")
     names.update(h.strip().lower().rstrip(".") for h in extra.split(",") if h.strip())
     return names
 

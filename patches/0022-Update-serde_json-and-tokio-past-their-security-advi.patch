@@ -1,5 +1,5 @@
-From 47c384608c29414fca331949929e1108e837ad8b Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From ea84dea83d61865026b78a05b85c0435470d1c4d Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 25 Dec 2026 18:19:21 +0000
 Subject: [PATCH 22/22] Update serde_json and tokio past their security
  advisories

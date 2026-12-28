@@ -1,7 +1,7 @@
-From b5e7b43a8dbd4ccf883b9e57946f26e55da09955 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From dac1de646d862ff20454dbcec4da6902453093a7 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 25 Dec 2026 16:59:43 +0000
-Subject: [PATCH 19/20] Info server: answer loopback names only, and don't let
+Subject: [PATCH 19/22] Info server: answer loopback names only, and don't let
  idle connections block it
 
 A web page in a browser on the same machine could reach 127.0.0.1:8632 under
@@ -14,7 +14,7 @@ few idle connections can't keep the clients out.
  1 file changed, 73 insertions(+), 13 deletions(-)
 
 diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
-index d7d7d4b..4bd0725 100644
+index c2eb696..dae5d95 100644
 --- a/crates/supvan-app/src/info.rs
 +++ b/crates/supvan-app/src/info.rs
 @@ -190,7 +190,9 @@ pub fn spawn_server(port: u16) {

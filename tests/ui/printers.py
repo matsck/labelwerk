@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Several printers in the web app (run with three simulated printers:
 40x30, 50x80 and an untagged roll). The printer choice at the top, the
 Printers card (queue mode, run size, confirming a roll size), the warnings

@@ -1,7 +1,7 @@
-From c91d9b8274da992845e45da58ba1153faaa0fdc1 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 864e4171853f2a0b9a76220010822155847fc3ce Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Mon, 21 Dec 2026 11:39:40 +0000
-Subject: [PATCH 16/20] Leave printers on an ignore list alone
+Subject: [PATCH 16/22] Leave printers on an ignore list alone
 
 SUPVAN_IGNORE lists printers (by printer name, advertised name or Bluetooth
 address, compared without case or punctuation) that discovery neither pairs

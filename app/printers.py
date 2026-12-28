@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-"""What Labelwerk keeps per printer: a friendly name, and a roll size
+# Copyright (C) 2026 the Stickerbox authors
+"""What Stickerbox keeps per printer: a friendly name, and a roll size
 confirmed by hand for a roll that doesn't report its size.
 
 The printers themselves come from supvan-cups (one per printer it found);
 this file only adds to them. It lives in ``printers.json`` in the state
-folder, written atomically under a file lock — ``labelwerk-admin`` (as
+folder, written atomically under a file lock — ``stickerbox-admin`` (as
 root) writes it too — and handed to the folder's owner.
 
 A size confirmed by hand stands for the roll that was in the printer then.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
+# Copyright (C) 2026 the Stickerbox authors
 """Label geometry, image processing and PWG raster encoding.
 
 Coordinates: a label "WxH" (e.g. 40x30) is designed on screen W wide and H

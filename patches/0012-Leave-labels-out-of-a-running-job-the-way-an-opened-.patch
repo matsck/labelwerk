@@ -1,10 +1,10 @@
-From 6154c4b003db6d8ffe646e02e7ee7335760ccf45 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From b15216e6066f56f5896690705ddf39218718c397 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Sun, 20 Dec 2026 10:46:24 +0000
-Subject: [PATCH 12/20] Leave labels out of a running job the way an opened lid
+Subject: [PATCH 12/22] Leave labels out of a running job the way an opened lid
  interrupts it
 
-A client that joins several prints into one job (Labelwerk) needs to
+A client that joins several prints into one job (Stickerbox) needs to
 cancel one of them without losing the others. POST
 http://127.0.0.1:$SUPVAN_INFO_PORT/job/skip?id=N&from=A&count=C records
 labels A..A+C (job order) as left out of job N. If the job is printing,
@@ -24,7 +24,7 @@ cancel and interrupt share it. Answers {ok, printed, running}.
  3 files changed, 260 insertions(+), 77 deletions(-)
 
 diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
-index e650f1c..48702b0 100644
+index 378d775..f1563c2 100644
 --- a/crates/supvan-app/src/info.rs
 +++ b/crates/supvan-app/src/info.rs
 @@ -238,14 +238,34 @@ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
@@ -83,7 +83,7 @@ index e650f1c..48702b0 100644
      }
  }
 diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
-index 425276e..cbe5975 100644
+index 425276e..4de2fca 100644
 --- a/crates/supvan-app/src/job.rs
 +++ b/crates/supvan-app/src/job.rs
 @@ -122,6 +122,74 @@ fn record_progress(job: u32, labels_done: usize) {
@@ -91,7 +91,7 @@ index 425276e..cbe5975 100644
  }
  
 +/// Labels a client asked to leave out of a job: `(first, count)` ranges of
-+/// label positions in job order (Labelwerk: the labels of a print that was
++/// label positions in job order (Stickerbox: the labels of a print that was
 +/// cancelled out of a joined run). Bounded like PROGRESS.
 +type Ranges = std::collections::HashMap<u32, Vec<(usize, usize)>>;
 +static EXCLUDED: LazyLock<std::sync::Mutex<Ranges>> = LazyLock::new(Default::default);

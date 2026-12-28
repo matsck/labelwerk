@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 the Labelwerk authors
-# Labelwerk - installer and updater for Debian 12/13 (run as root).
+# Copyright (C) 2026 the Stickerbox authors
+# Stickerbox - installer and updater for Debian 12/13 (run as root).
 #
 #   ./install.sh                  look at this machine, show what's installed and
 #                                 what would change, then ask before every step
@@ -14,23 +14,23 @@
 #   ./install.sh --clean-build    build supvan-cups from scratch: delete the
 #                                 compiled files first (several minutes; your
 #                                 settings and data are not touched)
-#   ./install.sh --headless       Labelwerk without web interface, API only
+#   ./install.sh --headless       Stickerbox without web interface, API only
 #                                 (for Home Assistant); --web-ui switches back
 #   ./install.sh --login on|off   security: on (default) = every browser needs the
 #                                 password once; off = browsers get in without
 #                                 one. Programs always need a key.
 #   ./install.sh --printing network|local
 #                                 local (default for new installs) = only this
-#                                 machine prints through port 8631 (Labelwerk,
+#                                 machine prints through port 8631 (Stickerbox,
 #                                 Home Assistant through it); network = any
 #                                 device may print there from its print dialog
 #                                 (Windows/macOS, no login; deprecated - the
-#                                 upload in Labelwerk replaces it)
+#                                 upload in Stickerbox replaces it)
 #   ./install.sh --add-printer [NAME]
 #                                 look for printers (turn them on near this
 #                                 machine first); NAME takes a removed one back
 #   ./install.sh --remove-printer NAME
-#                                 stop using a printer (see labelwerk-admin
+#                                 stop using a printer (see stickerbox-admin
 #                                 printer list for the names)
 #   ./install.sh --plain          show all output of every command instead of
 #                                 the live view of its last lines
@@ -42,16 +42,16 @@
 # step first checks what is there and only does what is missing or outdated.
 # Your settings (/etc/default/*), templates, queue and the printer's
 # registration are always kept. Every run is logged to
-# /var/log/labelwerk-install.log, with the full output of every command.
+# /var/log/stickerbox-install.log, with the full output of every command.
 set -Eeuo pipefail
 shopt -s nullglob
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ----------------------------------------------------------------- settings
-# LW_PREFIX moves every system path (used by the installer's own tests).
-P="${LW_PREFIX:-}"
-OPT="$P/opt/labelwerk"
+# SB_PREFIX moves every system path (used by the installer's own tests).
+P="${SB_PREFIX:-}"
+OPT="$P/opt/stickerbox"
 SRC="$P/opt/supvan-cups"
 UNITS="$P/etc/systemd/system"
 DEFAULTS="$P/etc/default"
@@ -59,14 +59,14 @@ BIN="$P/usr/bin"
 SBIN="$P/usr/local/sbin"
 VARLIB="$P/var/lib"
 AVAHI="$P/etc/avahi"
-LOG="$P/var/log/labelwerk-install.log"
-LOCK="$P/run/labelwerk-install.lock"
-SWAPFILE="$P/var/cache/labelwerk-build.swap"   # root's folder: no one else can plant a file there
+LOG="$P/var/log/stickerbox-install.log"
+LOCK="$P/run/stickerbox-install.lock"
+SWAPFILE="$P/var/cache/stickerbox-build.swap"   # root's folder: no one else can plant a file there
 
 # supvan-cups upstream and the commit our patches are made for.
 SUPVAN_REPO="${SUPVAN_REPO:-https://github.com/heeen/supvan-cups}"
 SUPVAN_BASE="${SUPVAN_BASE:-908430b89a7fa5bb6298155e1074b8af306ef5a0}"
-SUPVAN_BRANCH="labelwerk"
+SUPVAN_BRANCH="stickerbox"
 RUST_MIN="1.88"            # upstream uses let-chains (Rust 1.88+)
 BUILD_DISK_MB=3000         # Rust toolchain + build directory
 BUILD_MEM_MB=1500          # RAM + swap the compiler wants
@@ -107,7 +107,7 @@ while [[ $# -gt 0 ]]; do
       if [[ -n ${2:-} && ${2:0:1} != "-" ]]; then PRINTER_NAME="$2"; shift; fi ;;
     --remove-printer)
       PRINTER_ACTION="remove"; PRINTER_NAME="${2:-}"; shift
-      [[ -n $PRINTER_NAME ]] || { echo "--remove-printer needs the printer's name (labelwerk-admin printer list)" >&2; exit 2; } ;;
+      [[ -n $PRINTER_NAME ]] || { echo "--remove-printer needs the printer's name (stickerbox-admin printer list)" >&2; exit 2; } ;;
     -h|--help) awk 'NR > 1 && /^# (SPDX|Copyright)/ { next } NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -115,7 +115,7 @@ while [[ $# -gt 0 ]]; do
 done
 if (( PURGE && !UNINSTALL )); then echo "--purge only goes with --uninstall" >&2; exit 2; fi
 if [[ -n $PRINTER_NAME && ! $PRINTER_NAME =~ ^[a-z0-9_]{1,64}$ ]]; then
-  echo "Printer names are lower case letters, digits and _ (see: labelwerk-admin printer list)" >&2; exit 2
+  echo "Printer names are lower case letters, digits and _ (see: stickerbox-admin printer list)" >&2; exit 2
 fi
 if [[ -n $PRINTER_ACTION ]] && (( CHECK || UNINSTALL )); then
   echo "--add-printer / --remove-printer don't go together with --check or --uninstall." >&2; exit 2
@@ -239,8 +239,8 @@ run() {
 # ----------------------------------------------------------------- checks
 [[ $EUID -eq 0 ]] || { echo "Please run as root (sudo ./install.sh)." >&2; exit 1; }
 command -v apt-get >/dev/null || { echo "This installer is for Debian (apt-get not found)." >&2; exit 1; }
-for f in app/labelwerk.py systemd/labelwerk.service systemd/supvan-printer-app.service \
-         systemd/supvan-printer-app.default avahi/labelwerk.service; do
+for f in app/stickerbox.py systemd/stickerbox.service systemd/supvan-printer-app.service \
+         systemd/supvan-printer-app.default avahi/stickerbox.service; do
   [[ -f $HERE/$f ]] || { echo "Incomplete package: $f is missing next to install.sh." >&2; exit 1; }
 done
 
@@ -273,8 +273,8 @@ pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "insta
 missing_pkgs() { local p; for p in "$@"; do pkg_installed "$p" || printf '%s\n' "$p"; done; }
 unit_active() { systemctl is-active -q "$1" 2>/dev/null; }
 same_file() { [[ -f $1 && -f $2 ]] && cmp -s "$1" "$2"; }
-# The web interface's announcement, for the port Labelwerk listens on.
-avahi_service() { sed "s|<port>80</port>|<port>${LW_PORT:-80}</port>|" "$HERE/avahi/labelwerk.service"; }
+# The web interface's announcement, for the port Stickerbox listens on.
+avahi_service() { sed "s|<port>80</port>|<port>${SB_PORT:-80}</port>|" "$HERE/avahi/stickerbox.service"; }
 ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" == "$2" ]]; }   # $1 >= $2
 mem_mb() { awk -v k="$1" '$1==k":" {print int($2/1024)}' /proc/meminfo; }
 free_mb() { local d=$1; while [[ ! -d $d ]]; do d="$(dirname "$d")"; done; df -Pm "$d" | awk 'NR==2 {print $4}'; }
@@ -339,7 +339,7 @@ detect() {
   if [[ -x $SRC/target/release/supvan-printer-app && $SV_STATE != none && $SV_STATE != notgit ]]; then
     local head marker
     head="$(git -C "$SRC" rev-parse HEAD 2>/dev/null || true)"
-    marker="$(cat "$SRC/target/.labelwerk-built" 2>/dev/null || true)"
+    marker="$(cat "$SRC/target/.stickerbox-built" 2>/dev/null || true)"
     if [[ $marker == "$head" ]]; then SV_BUILT="current"
     elif [[ -z $marker ]] && same_file "$SRC/target/release/supvan-printer-app" "$BIN/supvan-printer-app" \
          && (( $(stat -c %Y "$SRC/target/release/supvan-printer-app") >= $(git -C "$SRC" log -1 --format=%ct) )); then
@@ -367,7 +367,7 @@ detect() {
   if [[ "$(sed -n 's/^[[:space:]]*SUPVAN_HOST=//p' "$DEFAULTS/supvan-printer-app" 2>/dev/null | tail -1 | tr -d '"[]' || true)" =~ ^(127\.[0-9.]+|::1|localhost)$ ]]; then
     PRINTING="local"
   fi
-  # A new install prints through Labelwerk only (printing from other devices'
+  # A new install prints through Stickerbox only (printing from other devices'
   # print dialogs is deprecated); an existing one keeps what it has.
   [[ $SV_DEFAULTS == missing ]] && PRINTING="local"
   PRINTING_TARGET="${WANT_PRINTING:-$PRINTING}"
@@ -378,32 +378,32 @@ detect() {
   done
   SV_RUNNING=0; unit_active supvan-printer-app && SV_RUNNING=1
 
-  # --- Labelwerk
-  LW_VERSION="none"
-  if [[ -f $OPT/app/labelwerk.py ]]; then LW_VERSION="$(cat "$OPT/VERSION" 2>/dev/null || echo "unknown")"; fi
-  LW_APP_CHANGED=1
+  # --- Stickerbox
+  SB_VERSION="none"
+  if [[ -f $OPT/app/stickerbox.py ]]; then SB_VERSION="$(cat "$OPT/VERSION" 2>/dev/null || echo "unknown")"; fi
+  SB_APP_CHANGED=1
   if [[ -d $OPT/app ]] && diff -rq -x __pycache__ -x state "$HERE/app" "$OPT/app" >/dev/null 2>&1; then
-    LW_APP_CHANGED=0
+    SB_APP_CHANGED=0
   fi
-  LW_UNIT="missing"; [[ -f $UNITS/labelwerk.service ]] && LW_UNIT="old"
-  same_file "$HERE/systemd/labelwerk.service" "$UNITS/labelwerk.service" && LW_UNIT="current"
-  LW_RUNNING=0; unit_active labelwerk && LW_RUNNING=1
-  LW_PORT="$(sed -n 's/^LABELWERK_PORT=//p' "$DEFAULTS/labelwerk" 2>/dev/null | tail -1 || true)"; LW_PORT="${LW_PORT//[^0-9]/}"; LW_PORT="${LW_PORT:-80}"
-  LW_MODE="web"
-  if [[ "$(sed -n 's/^LABELWERK_HEADLESS=//p' "$DEFAULTS/labelwerk" 2>/dev/null | tail -1 | tr 'A-Z' 'a-z' || true)" =~ ^(1|yes|true|on)$ ]]; then
-    LW_MODE="headless"
+  SB_UNIT="missing"; [[ -f $UNITS/stickerbox.service ]] && SB_UNIT="old"
+  same_file "$HERE/systemd/stickerbox.service" "$UNITS/stickerbox.service" && SB_UNIT="current"
+  SB_RUNNING=0; unit_active stickerbox && SB_RUNNING=1
+  SB_PORT="$(sed -n 's/^STICKERBOX_PORT=//p' "$DEFAULTS/stickerbox" 2>/dev/null | tail -1 || true)"; SB_PORT="${SB_PORT//[^0-9]/}"; SB_PORT="${SB_PORT:-80}"
+  SB_MODE="web"
+  if [[ "$(sed -n 's/^STICKERBOX_HEADLESS=//p' "$DEFAULTS/stickerbox" 2>/dev/null | tail -1 | tr 'A-Z' 'a-z' || true)" =~ ^(1|yes|true|on)$ ]]; then
+    SB_MODE="headless"
   fi
-  MODE="${WANT_MODE:-$LW_MODE}"
+  MODE="${WANT_MODE:-$SB_MODE}"
   PORT_BUSY=""
-  if (( !LW_RUNNING )) && command -v ss >/dev/null; then
-    PORT_BUSY="$(ss -Hltnp "sport = :$LW_PORT" 2>/dev/null | head -1 || true)"
+  if (( !SB_RUNNING )) && command -v ss >/dev/null; then
+    PORT_BUSY="$(ss -Hltnp "sport = :$SB_PORT" 2>/dev/null | head -1 || true)"
   fi
 
   # --- access (login, keys): asked of the terminal tool in this package
   AUTH_CONFIGURED="no"; AUTH_LOGIN="on"; AUTH_PASSWORD="no"; AUTH_APPKEY="no"; AUTH_KEYS=0; AUTH_OPENKEYS=0
   if command -v python3 >/dev/null; then
     local line
-    line="$(python3 "$HERE/tools/labelwerk-admin" --state "$VARLIB/labelwerk" status --short 2>/dev/null || true)"
+    line="$(python3 "$HERE/tools/stickerbox-admin" --state "$VARLIB/stickerbox" status --short 2>/dev/null || true)"
     [[ $line =~ configured=([a-z]+) ]] && AUTH_CONFIGURED=${BASH_REMATCH[1]}
     [[ $line =~ login=([a-z]+) ]] && AUTH_LOGIN=${BASH_REMATCH[1]}
     [[ $line =~ password=([a-z]+) ]] && AUTH_PASSWORD=${BASH_REMATCH[1]}
@@ -413,14 +413,14 @@ detect() {
   fi
   [[ $AUTH_CONFIGURED == yes ]] || AUTH_LOGIN=""
   LOGIN_TARGET="${WANT_LOGIN:-${AUTH_LOGIN:-on}}"
-  ADMIN_LINK="missing"; [[ -L $SBIN/labelwerk-admin ]] && ADMIN_LINK="present"
+  ADMIN_LINK="missing"; [[ -L $SBIN/stickerbox-admin ]] && ADMIN_LINK="present"
 
   # --- network name
   AVAHI_NAME=""
   [[ -f $AVAHI/avahi-daemon.conf ]] && AVAHI_NAME="$(sed -n 's/^host-name=//p' "$AVAHI/avahi-daemon.conf" | tail -1)"
   # The web interface is announced on the network; headless, it isn't.
-  AVAHI_SERVICE="missing"; [[ -f $AVAHI/services/labelwerk.service ]] && AVAHI_SERVICE="old"
-  [[ -f $AVAHI/services/labelwerk.service ]] && cmp -s <(avahi_service) "$AVAHI/services/labelwerk.service" \
+  AVAHI_SERVICE="missing"; [[ -f $AVAHI/services/stickerbox.service ]] && AVAHI_SERVICE="old"
+  [[ -f $AVAHI/services/stickerbox.service ]] && cmp -s <(avahi_service) "$AVAHI/services/stickerbox.service" \
     && AVAHI_SERVICE="current"
   if [[ $MODE == headless ]]; then
     if [[ $AVAHI_SERVICE == missing ]]; then AVAHI_SERVICE="current"; else AVAHI_SERVICE="old"; fi
@@ -489,7 +489,7 @@ analyse_patches() {
 
 # ============================================================ overview
 show_status() {
-  bold "Labelwerk installer - package $PKG_VERSION"
+  bold "Stickerbox installer - package $PKG_VERSION"
   echo
   bold "This machine"
   if [[ $OS_ID == debian && ( $OS_VER == 12 || $OS_VER == 13 ) ]]; then good "Debian $OS_VER"
@@ -536,7 +536,7 @@ show_status() {
     (( RUST_LOG_OFF )) && todo "RUST_LOG=info is off - the log shows no print lines"
   fi
   if [[ $PRINTING == local ]]; then good "Printing through port 8631: this machine only"
-  else note "Printing through port 8631: every device on the network, no login (print dialogs; deprecated - Labelwerk's upload replaces it)"; fi
+  else note "Printing through port 8631: every device on the network, no login (print dialogs; deprecated - Stickerbox's upload replaces it)"; fi
   [[ $PRINTING_TARGET != "$PRINTING" ]] && todo "Switch printing to $PRINTING_TARGET (--printing $PRINTING_TARGET)"
   (( ${#OLD_DROPINS[@]} )) && todo "Old override files: ${OLD_DROPINS[*]##*/}"
   [[ -f $UNITS/supvan-printer-app.service.d/relax-sandbox.conf ]] \
@@ -545,21 +545,21 @@ show_status() {
   if [[ -n $PRINTER ]]; then good "Printer registered: $PRINTER"
   elif (( SV_RUNNING )); then todo "No printer registered yet (it must be on when the service starts)"; fi
   echo
-  bold "Labelwerk"
-  case $LW_VERSION in
+  bold "Stickerbox"
+  case $SB_VERSION in
     none)    todo "Not installed" ;;
-    unknown) (( LW_APP_CHANGED )) && todo "Installed (older version) -> $PKG_VERSION" || good "Installed, same files as this package" ;;
-    *)       if (( !LW_APP_CHANGED )); then good "Version $LW_VERSION, up to date"
-             elif [[ $LW_VERSION == "$PKG_VERSION" ]]; then todo "Version $LW_VERSION, but files differ from this package"
-             else todo "Installed $LW_VERSION -> $PKG_VERSION"; fi ;;
+    unknown) (( SB_APP_CHANGED )) && todo "Installed (older version) -> $PKG_VERSION" || good "Installed, same files as this package" ;;
+    *)       if (( !SB_APP_CHANGED )); then good "Version $SB_VERSION, up to date"
+             elif [[ $SB_VERSION == "$PKG_VERSION" ]]; then todo "Version $SB_VERSION, but files differ from this package"
+             else todo "Installed $SB_VERSION -> $PKG_VERSION"; fi ;;
   esac
-  case $LW_UNIT in current) good "Service file up to date" ;; old) todo "Service file outdated" ;; missing) todo "Service not set up" ;; esac
-  if [[ $LW_MODE == headless ]]; then note "Mode: headless (API only, no web interface)"; else note "Mode: web interface and API"; fi
-  if [[ $MODE != "$LW_MODE" ]]; then
+  case $SB_UNIT in current) good "Service file up to date" ;; old) todo "Service file outdated" ;; missing) todo "Service not set up" ;; esac
+  if [[ $SB_MODE == headless ]]; then note "Mode: headless (API only, no web interface)"; else note "Mode: web interface and API"; fi
+  if [[ $MODE != "$SB_MODE" ]]; then
     if [[ $MODE == headless ]]; then todo "Switch to headless (--headless)"; else todo "Switch the web interface on (--web-ui)"; fi
   fi
-  (( LW_RUNNING )) && good "Running on port $LW_PORT" || todo "Not running"
-  [[ -n $PORT_BUSY ]] && bad "Port $LW_PORT is used by another program: $PORT_BUSY"
+  (( SB_RUNNING )) && good "Running on port $SB_PORT" || todo "Not running"
+  [[ -n $PORT_BUSY ]] && bad "Port $SB_PORT is used by another program: $PORT_BUSY"
   echo
   bold "Access"
   if [[ $AUTH_CONFIGURED != yes ]]; then
@@ -629,13 +629,13 @@ make_plan() {
         || ${#OLD_DROPINS[@]} -gt 0 ]] || (( BUILDING )) || { (( SV_BINARY )) && (( !SV_RUNNING )); } || [[ $SV_STATE == none ]]; then
     plan step_supvan_service "Set up the printer service" "service file and settings; your settings are kept"
   fi
-  if [[ $MODE != "$LW_MODE" ]]; then
+  if [[ $MODE != "$SB_MODE" ]]; then
     if [[ $MODE == headless ]]; then plan step_mode "Switch to headless mode" "web interface off, the API keeps working"
     else plan step_mode "Switch the web interface on"; fi
   fi
-  if (( LW_APP_CHANGED )) || [[ $LW_UNIT != current || $ADMIN_LINK != present ]] || (( !LW_RUNNING )); then
-    if [[ $LW_VERSION == none ]]; then plan step_app "Install Labelwerk" "to $OPT, service 'labelwerk', port $LW_PORT"
-    else plan step_app "Update Labelwerk to $PKG_VERSION" "templates, settings and queue are kept"; fi
+  if (( SB_APP_CHANGED )) || [[ $SB_UNIT != current || $ADMIN_LINK != present ]] || (( !SB_RUNNING )); then
+    if [[ $SB_VERSION == none ]]; then plan step_app "Install Stickerbox" "to $OPT, service 'stickerbox', port $SB_PORT"
+    else plan step_app "Update Stickerbox to $PKG_VERSION" "templates, settings and queue are kept"; fi
   fi
   if [[ $AUTH_CONFIGURED != yes ]]; then
     if [[ $MODE == headless ]]; then plan step_access "Set up access" "enrolls the passwordless-access key; programs then need a key"
@@ -703,8 +703,8 @@ step_rust() {
 }
 
 git_identity() {
-  git -C "$SRC" config user.name >/dev/null || git -C "$SRC" config user.name "Labelwerk setup"
-  git -C "$SRC" config user.email >/dev/null || git -C "$SRC" config user.email "labelwerk@localhost"
+  git -C "$SRC" config user.name >/dev/null || git -C "$SRC" config user.name "Stickerbox setup"
+  git -C "$SRC" config user.email >/dev/null || git -C "$SRC" config user.email "stickerbox@localhost"
   return 0
 }
 
@@ -740,7 +740,7 @@ step_patches() {
 
 step_rebase() {
   local backup
-  backup="labelwerk-backup-$(date +%Y%m%d-%H%M%S)"
+  backup="stickerbox-backup-$(date +%Y%m%d-%H%M%S)"
   git -C "$SRC" branch "$backup"
   keep "Current state saved as branch $backup (git -C $SRC log $backup)"
   git -C "$SRC" checkout -q -B "$SUPVAN_BRANCH" "$SUPVAN_BASE"
@@ -767,7 +767,7 @@ step_build() {
   (( MEM_TOTAL < BUILD_MEM_MB )) && export CARGO_BUILD_JOBS=1
   if (( $(free_mb "$SRC") < BUILD_DISK_MB / 2 )); then todo "Little disk space left ($(free_mb "$SRC") MB) - the build may fail"; fi
   if (( CLEAN )); then
-    rm -f "$SRC/target/.labelwerk-built"
+    rm -f "$SRC/target/.stickerbox-built"
     run "Delete the compiled files (--clean-build)" make -C "$SRC" clean
   fi
   note "This takes a few minutes; harmless 'warning:' lines from the compiler can appear."
@@ -780,7 +780,7 @@ step_build() {
   unit_active supvan-printer-app && was_running=1
   if (( was_running )); then run "Stop the printer service" systemctl stop supvan-printer-app; fi
   run "Install the programs" make -C "$SRC" install DESTDIR="$P"
-  git -C "$SRC" rev-parse HEAD >"$SRC/target/.labelwerk-built"
+  git -C "$SRC" rev-parse HEAD >"$SRC/target/.stickerbox-built"
   command -v udevadm >/dev/null && { udevadm control --reload || true; }
   # Upstream's install also drops a user unit we don't use; harmless.
   if (( was_running )); then run "Start the printer service" systemctl start supvan-printer-app; fi
@@ -834,7 +834,7 @@ merge_settings() {
 apply_printing() {
   local file=$1 target=$PRINTING_TARGET
   if [[ $SV_DEFAULTS == missing && -z $WANT_PRINTING ]] && (( !YES )); then
-    note "Other devices can print through Labelwerk (upload a PDF or image). Printing straight from their"
+    note "Other devices can print through Stickerbox (upload a PDF or image). Printing straight from their"
     note "print dialog (Windows/macOS, port 8631, no login) is deprecated, but still possible."
     ask "Also allow printing from other devices' print dialogs?" && target=network || target=local
   fi
@@ -844,7 +844,7 @@ apply_printing() {
     else
       printf '\n# Printing through port 8631 from this machine only (install.sh --printing)\nSUPVAN_HOST=127.0.0.1\n' >>"$file"
     fi
-    [[ $PRINTING == local && $SV_DEFAULTS != missing ]] || keep "Printing through port 8631: this machine only (other devices print through Labelwerk)"
+    [[ $PRINTING == local && $SV_DEFAULTS != missing ]] || keep "Printing through port 8631: this machine only (other devices print through Stickerbox)"
   elif grep -qE '^[[:space:]]*SUPVAN_HOST=' "$file"; then
     sed -i -E 's/^[[:space:]]*SUPVAN_HOST=.*/#SUPVAN_HOST=127.0.0.1/' "$file"
     keep "Printing through port 8631: every device on the network again"
@@ -922,8 +922,8 @@ CONF
 
 step_app() {
   if [[ -n $PORT_BUSY ]]; then
-    bad "Port $LW_PORT is taken: $PORT_BUSY"
-    note "Set LABELWERK_PORT=8080 (for example) in $DEFAULTS/labelwerk, then run again."
+    bad "Port $SB_PORT is taken: $PORT_BUSY"
+    note "Set STICKERBOX_PORT=8080 (for example) in $DEFAULTS/stickerbox, then run again."
     ask "Install anyway (it won't start until the port is free)?" || return 0
   fi
   mkdir -p "$OPT"
@@ -943,29 +943,29 @@ step_app() {
       [[ -f $HERE/$f ]] && cp "$HERE/$f" "$OPT/$f"
     done
   fi
-  chmod 755 "$OPT/tools/labelwerk-admin" 2>/dev/null || true
-  mkdir -p "$SBIN" && ln -sfn "$OPT/tools/labelwerk-admin" "$SBIN/labelwerk-admin"
-  install -D -m 644 "$HERE/systemd/labelwerk.service" "$UNITS/labelwerk.service"
+  chmod 755 "$OPT/tools/stickerbox-admin" 2>/dev/null || true
+  mkdir -p "$SBIN" && ln -sfn "$OPT/tools/stickerbox-admin" "$SBIN/stickerbox-admin"
+  install -D -m 644 "$HERE/systemd/stickerbox.service" "$UNITS/stickerbox.service"
   systemctl daemon-reload
-  systemctl enable -q labelwerk
-  run "Start Labelwerk" systemctl restart labelwerk || true
+  systemctl enable -q stickerbox
+  run "Start Stickerbox" systemctl restart stickerbox || true
   sleep 2
-  if unit_active labelwerk; then
-    good "Labelwerk running"
+  if unit_active stickerbox; then
+    good "Stickerbox running"
     [[ -d $OPT/app.old ]] && dim "  previous version kept in $OPT/app.old"
   else
-    bad "Labelwerk did not start. Its last log lines:"
-    journalctl -u labelwerk -n 15 --no-pager | sed 's/^/    /'
+    bad "Stickerbox did not start. Its last log lines:"
+    journalctl -u stickerbox -n 15 --no-pager | sed 's/^/    /'
     if [[ -d $OPT/app.old ]] && ask "Go back to the previous version?"; then
       rm -rf "$OPT/app"; mv "$OPT/app.old" "$OPT/app"
-      systemctl restart labelwerk
+      systemctl restart stickerbox
     fi
   fi
   return 0
 }
 
-# Named like the command, so the live view shows "labelwerk-admin setup".
-labelwerk-admin() { python3 "$HERE/tools/labelwerk-admin" --state "$VARLIB/labelwerk" "$@"; }
+# Named like the command, so the live view shows "stickerbox-admin setup".
+stickerbox-admin() { python3 "$HERE/tools/stickerbox-admin" --state "$VARLIB/stickerbox" "$@"; }
 
 ask_yes() {   # like ask, but Enter means yes
   if (( YES )); then note "$1 -> yes (--yes)"; return 0; fi
@@ -999,24 +999,24 @@ set_password() {
   pw=""
   (( YES )) || pw="$(read_new_password)"
   if [[ -n $pw ]]; then
-    printf '%s\n' "$pw" | labelwerk-admin password --stdin >/dev/null
+    printf '%s\n' "$pw" | stickerbox-admin password --stdin >/dev/null
     good "Password set"
   else
-    out="$(labelwerk-admin password --generate)"
-    secret "Generated password: ${B}${out#New password: }${N}  - write it down; change it with labelwerk-admin password"
+    out="$(stickerbox-admin password --generate)"
+    secret "Generated password: ${B}${out#New password: }${N}  - write it down; change it with stickerbox-admin password"
   fi
   return 0
 }
 
 # Keys made while the login was off could come from any device on the network.
 # Before the login goes on: list them, ask whether to keep them (Enter = no;
-# --yes revokes them). Sets KEYS_FLAG for `labelwerk-admin login on`.
+# --yes revokes them). Sets KEYS_FLAG for `stickerbox-admin login on`.
 keys_without_login() {
   KEYS_FLAG=--revoke-keys
   (( ${AUTH_OPENKEYS:-0} > 0 )) || return 0
   note "Keys made while the login was off (any device on your network could have made them):"
   local k
-  while IFS= read -r k; do note "  $k"; done < <(python3 "$HERE/tools/labelwerk-admin" --state "$VARLIB/labelwerk" key list 2>/dev/null \
+  while IFS= read -r k; do note "  $k"; done < <(python3 "$HERE/tools/stickerbox-admin" --state "$VARLIB/stickerbox" key list 2>/dev/null \
     | sed -n 's/^k_[0-9a-f]*  //; s/  (made without a login)$//p' | head -20)
   if (( YES )); then
     note "They are revoked (--yes)."
@@ -1026,14 +1026,14 @@ keys_without_login() {
 }
 
 step_access() {
-  if [[ ! -d $VARLIB/labelwerk && -z $P ]]; then
-    bad "Labelwerk hasn't started yet, so its data folder doesn't exist - run install.sh again once it runs"
+  if [[ ! -d $VARLIB/stickerbox && -z $P ]]; then
+    bad "Stickerbox hasn't started yet, so its data folder doesn't exist - run install.sh again once it runs"
     return 0
   fi
   if [[ $AUTH_CONFIGURED != yes ]]; then
-    run "Set up access" labelwerk-admin setup || return 0
+    run "Set up access" stickerbox-admin setup || return 0
     if [[ $MODE == headless ]]; then
-      keep "Headless: create a key for each program with: labelwerk-admin key create NAME"
+      keep "Headless: create a key for each program with: stickerbox-admin key create NAME"
       return 0
     fi
     local login=$LOGIN_TARGET
@@ -1042,46 +1042,46 @@ step_access() {
     fi
     if [[ $login == on ]]; then
       set_password
-      labelwerk-admin login on --revoke-keys >/dev/null
+      stickerbox-admin login on --revoke-keys >/dev/null
       keep "Login on: each browser needs the password once, then stays logged in"
     else
-      labelwerk-admin login off >/dev/null
+      stickerbox-admin login off >/dev/null
       keep "Login off: anyone on your network can use the web app (turn on: install.sh --login on)"
     fi
   else
-    if [[ $AUTH_APPKEY != yes ]]; then run "Enroll the passwordless-access key" labelwerk-admin key app || true; fi
+    if [[ $AUTH_APPKEY != yes ]]; then run "Enroll the passwordless-access key" stickerbox-admin key app || true; fi
     # Login on without a password (e.g. set up headless, now with the web
     # interface) lets nobody in: ask for one.
     if [[ $LOGIN_TARGET == on && $AUTH_PASSWORD != yes && $MODE != headless ]]; then set_password; fi
     if [[ $LOGIN_TARGET != "$AUTH_LOGIN" ]]; then
       if [[ $LOGIN_TARGET == on ]]; then
         keys_without_login
-        labelwerk-admin login on "$KEYS_FLAG" >/dev/null
+        stickerbox-admin login on "$KEYS_FLAG" >/dev/null
         keep "Login on: browsers that got in without it are signed out"
       else
-        labelwerk-admin login off >/dev/null
+        stickerbox-admin login off >/dev/null
         keep "Login off: anyone on your network can use the web app"
       fi
     fi
   fi
-  keep "Keys, password, login: Settings -> Access, or labelwerk-admin on this machine"
+  keep "Keys, password, login: Settings -> Access, or stickerbox-admin on this machine"
   return 0
 }
 
 step_mode() {
-  local file="$DEFAULTS/labelwerk" value=0
+  local file="$DEFAULTS/stickerbox" value=0
   [[ $MODE == headless ]] && value=1
-  if [[ -f $file ]] && grep -qE '^#?[[:space:]]*LABELWERK_HEADLESS=' "$file"; then
-    sed -i -E "s/^#?[[:space:]]*LABELWERK_HEADLESS=.*/LABELWERK_HEADLESS=${value}/" "$file"
+  if [[ -f $file ]] && grep -qE '^#?[[:space:]]*STICKERBOX_HEADLESS=' "$file"; then
+    sed -i -E "s/^#?[[:space:]]*STICKERBOX_HEADLESS=.*/STICKERBOX_HEADLESS=${value}/" "$file"
   else
     install -D -m 644 /dev/null "$file.tmp"
     { [[ -f $file ]] && cat "$file"
       printf '\n# 1 = no web interface, only the API (for Home Assistant). install.sh --headless / --web-ui\n'
-      printf 'LABELWERK_HEADLESS=%s\n' "$value"; } >"$file.tmp"
+      printf 'STICKERBOX_HEADLESS=%s\n' "$value"; } >"$file.tmp"
     mv "$file.tmp" "$file"
   fi
-  good "LABELWERK_HEADLESS=$value in $file"
-  if [[ -f $UNITS/labelwerk.service ]]; then run "Restart Labelwerk" systemctl restart labelwerk || true; fi
+  good "STICKERBOX_HEADLESS=$value in $file"
+  if [[ -f $UNITS/stickerbox.service ]]; then run "Restart Stickerbox" systemctl restart stickerbox || true; fi
   return 0
 }
 
@@ -1095,11 +1095,11 @@ step_avahi() {
     sed -i "/^\[server\]/a host-name=${WANT_NAME}" "$conf"
   fi
   if [[ $MODE == headless ]]; then
-    rm -f "$AVAHI/services/labelwerk.service"
+    rm -f "$AVAHI/services/stickerbox.service"
   else
     mkdir -p "$AVAHI/services"
-    avahi_service >"$AVAHI/services/labelwerk.service"
-    chmod 644 "$AVAHI/services/labelwerk.service"
+    avahi_service >"$AVAHI/services/stickerbox.service"
+    chmod 644 "$AVAHI/services/stickerbox.service"
   fi
   systemctl enable -q avahi-daemon
   run "Restart Avahi" systemctl restart avahi-daemon
@@ -1122,7 +1122,7 @@ find_printer() {
     sleep 12
     tries=$((tries + 1))
   done
-  todo "No printer yet: switch it on, keep it near this machine, and run: labelwerk-admin printer add"
+  todo "No printer yet: switch it on, keep it near this machine, and run: stickerbox-admin printer add"
   (( BT_ADAPTER )) && dim "  Bluetooth printers are found by name (T0...): 'supvan-cli discover' lists what is in range."
   return 0
 }
@@ -1130,12 +1130,12 @@ find_printer() {
 final_check() {
   bold "Check"
   local ok=1 svc
-  for svc in supvan-printer-app labelwerk avahi-daemon; do
+  for svc in supvan-printer-app stickerbox avahi-daemon; do
     if unit_active "$svc"; then good "$svc running"; else bad "$svc NOT running"; ok=0; fi
   done
-  if curl -fsS --max-time 5 -o /dev/null -H "Host: localhost" "http://localhost:${LW_PORT}/api/auth/status"; then
-    good "Labelwerk answers on port $LW_PORT"
-  else bad "Labelwerk does not answer on port $LW_PORT"; ok=0; fi
+  if curl -fsS --max-time 5 -o /dev/null -H "Host: localhost" "http://localhost:${SB_PORT}/api/auth/status"; then
+    good "Stickerbox answers on port $SB_PORT"
+  else bad "Stickerbox does not answer on port $SB_PORT"; ok=0; fi
   unit_active supvan-printer-app && find_printer
   local ip; ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
   echo
@@ -1146,10 +1146,10 @@ final_check() {
     return 0
   fi
   bold "All set."
-  local port=""; [[ $LW_PORT != 80 ]] && port=":$LW_PORT"
+  local port=""; [[ $SB_PORT != 80 ]] && port=":$SB_PORT"
   if [[ $MODE == headless ]]; then
     note "Headless: no web interface. API: http://${WANT_NAME}.local${port}/api/status"
-    note "Next: make a key for each program with: labelwerk-admin key create NAME"
+    note "Next: make a key for each program with: stickerbox-admin key create NAME"
   else
     note "Open:  http://${WANT_NAME}.local${port}   or   http://${ip:-<IP of this machine>}${port}"
     note "Next: open it, log in (if login is on), then Settings -> Label sizes -> Test print for each roll."
@@ -1159,70 +1159,96 @@ final_check() {
   return 0
 }
 
-# ============================================================ the old name
-# Until December 2026 this project was called "Label Studio": service
-# labelstudio, /opt/labelstudio, /var/lib/labelstudio, /etc/default/labelstudio,
-# labelstudio-admin, supvan-cups branch "labelstudio". An install under those
-# names is moved over once, before anything else looks at the machine.
-OLD_OPT="$P/opt/labelstudio"
+# ============================================================ earlier names
+# This project was called "Label Studio" until December 2026 and "Labelwerk"
+# until 1.0.2. An install under one of those names (service, /opt/NAME,
+# /var/lib/NAME, /etc/default/NAME, NAME-admin, supvan-cups branch NAME) is
+# moved over once, before anything else looks at the machine. The old
+# command names keep working as links to stickerbox-admin.
+OLD_NAMES=(labelwerk labelstudio)
+old_title() { case $1 in labelwerk) echo "Labelwerk" ;; labelstudio) echo "Label Studio" ;; esac; }
+old_env() { case $1 in labelwerk) echo "LABELWERK_" ;; labelstudio) echo "LABELSTUDIO_" ;; esac; }
+old_name_found() {
+  local o=$1
+  [[ -e $UNITS/$o.service || -d $P/opt/$o || -e $VARLIB/$o || -d $VARLIB/private/$o \
+     || -f $DEFAULTS/$o || -f $AVAHI/services/$o.service ]]
+}
 old_install_found() {
-  [[ -e $UNITS/labelstudio.service || -d $OLD_OPT || -e $VARLIB/labelstudio || -d $VARLIB/private/labelstudio \
-     || -f $DEFAULTS/labelstudio || -f $AVAHI/services/labelstudio.service ]]
+  local o
+  for o in "${OLD_NAMES[@]}"; do old_name_found "$o" && return 0; done
+  return 1
+}
+
+migrate_from() {
+  local o=$1 title; title="$(old_title "$1")"
+  logline "migrating from an earlier name ($o)"
+  systemctl disable --now "$o" >>"$LOG" 2>&1 || true
+  # Data: with DynamicUser, systemd keeps it in private/ and links it from /var/lib.
+  if [[ -d $VARLIB/private/$o && ! -e $VARLIB/private/stickerbox && ! -e $VARLIB/stickerbox ]]; then
+    mv "$VARLIB/private/$o" "$VARLIB/private/stickerbox"
+    ln -s private/stickerbox "$VARLIB/stickerbox"     # what systemd links at start; the steps below read it
+    good "Data moved to $VARLIB/stickerbox"
+  elif [[ -d $VARLIB/$o && ! -L $VARLIB/$o && ! -e $VARLIB/stickerbox && ! -e $VARLIB/private/stickerbox ]]; then
+    mv "$VARLIB/$o" "$VARLIB/stickerbox"
+    good "Data moved to $VARLIB/stickerbox"
+  elif [[ -d $VARLIB/private/$o || ( -d $VARLIB/$o && ! -L $VARLIB/$o ) ]]; then
+    bad "$VARLIB/stickerbox already exists - the old data ($VARLIB/$o) is left where it is"
+  fi
+  if [[ -L $VARLIB/$o && ! -e $VARLIB/$o ]]; then rm -f "$VARLIB/$o"; fi
+  # Settings file: same settings under the new names; the old file is kept as .bak.
+  if [[ -f $DEFAULTS/$o ]]; then
+    if [[ ! -e $DEFAULTS/stickerbox ]]; then
+      sed "s/$(old_env "$o")/STICKERBOX_/g" "$DEFAULTS/$o" >"$DEFAULTS/stickerbox"
+      chmod --reference="$DEFAULTS/$o" "$DEFAULTS/stickerbox" 2>/dev/null || true
+      good "Settings moved to $DEFAULTS/stickerbox"
+    else
+      note "$DEFAULTS/stickerbox already exists - kept; the old settings are in $DEFAULTS/$o.bak"
+    fi
+    mv "$DEFAULTS/$o" "$DEFAULTS/$o.bak"
+  fi
+  # Program: the update step installs the new files over it (keeping app.old).
+  if [[ -d $P/opt/$o && ! -e $OPT ]]; then mv "$P/opt/$o" "$OPT"; elif [[ -d $P/opt/$o ]]; then rm -rf "$P/opt/$o"; fi
+  rm -f "$UNITS/$o.service" "$AVAHI/services/$o.service"
+  # supvan-cups: the patch branch gets the new name.
+  if [[ -d $SRC/.git ]] && git -C "$SRC" show-ref --verify -q "refs/heads/$o" \
+     && ! git -C "$SRC" show-ref --verify -q "refs/heads/$SUPVAN_BRANCH"; then
+    git -C "$SRC" branch -m "$o" "$SUPVAN_BRANCH" >>"$LOG" 2>&1 && good "supvan-cups branch renamed to $SUPVAN_BRANCH"
+  fi
+  if [[ -f $SRC/target/.$o-built && ! -f $SRC/target/.stickerbox-built ]]; then
+    mv "$SRC/target/.$o-built" "$SRC/target/.stickerbox-built"
+  fi
+  good "Moved from $title to Stickerbox"
+}
+
+# The old command names: their links now point to stickerbox-admin (they
+# pointed into the old program folder).
+old_admin_links() {
+  local o
+  for o in "${OLD_NAMES[@]}"; do
+    [[ -L $SBIN/$o-admin ]] && ln -sfn "$OPT/tools/stickerbox-admin" "$SBIN/$o-admin"
+  done
+  return 0
 }
 
 migrate_old_name() {
-  bold "Found an install under the old name, Label Studio"
-  note "It is moved to Labelwerk first: templates, settings, queue, keys, password and"
+  local o found=()
+  for o in "${OLD_NAMES[@]}"; do old_name_found "$o" && found+=("$o"); done
+  bold "Found an install under an earlier name: $(old_title "${found[0]}")"
+  note "It is moved to Stickerbox first: templates, settings, queue, keys, password and"
   note "the network name stay as they are. Programs keep working with their keys."
   if (( CHECK )); then
     note "(--check: not moved now; the overview below doesn't include it yet)"
     echo
     return 0
   fi
-  if ! ask "Move it to Labelwerk now?"; then
+  if ! ask "Move it to Stickerbox now?"; then
     echo "Nothing changed. The installer can't continue next to the old install."
     exit 1
   fi
-  logline "migrating from the old name (labelstudio)"
-  systemctl disable --now labelstudio >>"$LOG" 2>&1 || true
-  # Data: with DynamicUser, systemd keeps it in private/ and links it from /var/lib.
-  if [[ -d $VARLIB/private/labelstudio && ! -e $VARLIB/private/labelwerk && ! -e $VARLIB/labelwerk ]]; then
-    mv "$VARLIB/private/labelstudio" "$VARLIB/private/labelwerk"
-    ln -s private/labelwerk "$VARLIB/labelwerk"     # what systemd links at start; the steps below read it
-    good "Data moved to $VARLIB/labelwerk"
-  elif [[ -d $VARLIB/labelstudio && ! -L $VARLIB/labelstudio && ! -e $VARLIB/labelwerk && ! -e $VARLIB/private/labelwerk ]]; then
-    mv "$VARLIB/labelstudio" "$VARLIB/labelwerk"
-    good "Data moved to $VARLIB/labelwerk"
-  elif [[ -d $VARLIB/private/labelstudio || ( -d $VARLIB/labelstudio && ! -L $VARLIB/labelstudio ) ]]; then
-    bad "$VARLIB/labelwerk already exists - the old data ($VARLIB/labelstudio) is left where it is"
-  fi
-  if [[ -L $VARLIB/labelstudio && ! -e $VARLIB/labelstudio ]]; then rm -f "$VARLIB/labelstudio"; fi
-  # Settings file: same settings under the new names; the old file is kept as .bak.
-  if [[ -f $DEFAULTS/labelstudio ]]; then
-    if [[ ! -e $DEFAULTS/labelwerk ]]; then
-      sed 's/LABELSTUDIO_/LABELWERK_/g' "$DEFAULTS/labelstudio" >"$DEFAULTS/labelwerk"
-      chmod --reference="$DEFAULTS/labelstudio" "$DEFAULTS/labelwerk" 2>/dev/null || true
-      good "Settings moved to $DEFAULTS/labelwerk"
-    else
-      note "$DEFAULTS/labelwerk already exists - kept; the old settings are in $DEFAULTS/labelstudio.bak"
-    fi
-    mv "$DEFAULTS/labelstudio" "$DEFAULTS/labelstudio.bak"
-  fi
-  # Program: the update step installs the new files over it (keeping app.old).
-  if [[ -d $OLD_OPT && ! -e $OPT ]]; then mv "$OLD_OPT" "$OPT"; elif [[ -d $OLD_OPT ]]; then rm -rf "$OLD_OPT"; fi
-  rm -f "$UNITS/labelstudio.service" "$AVAHI/services/labelstudio.service"
+  for o in "${found[@]}"; do migrate_from "$o"; done
   systemctl daemon-reload >>"$LOG" 2>&1 || true
-  # The old command name keeps working for now.
-  if [[ -L $SBIN/labelstudio-admin || ! -e $SBIN/labelstudio-admin ]]; then
-    mkdir -p "$SBIN" && ln -sfn "$OPT/tools/labelwerk-admin" "$SBIN/labelstudio-admin"
-  fi
-  # supvan-cups: the patch branch gets the new name.
-  if [[ -d $SRC/.git ]] && git -C "$SRC" show-ref --verify -q refs/heads/labelstudio \
-     && ! git -C "$SRC" show-ref --verify -q "refs/heads/$SUPVAN_BRANCH"; then
-    git -C "$SRC" branch -m labelstudio "$SUPVAN_BRANCH" >>"$LOG" 2>&1 && good "supvan-cups branch renamed to $SUPVAN_BRANCH"
-  fi
-  if [[ -f $SRC/target/.labelstudio-built ]]; then mv "$SRC/target/.labelstudio-built" "$SRC/target/.labelwerk-built"; fi
-  good "Moved to Labelwerk; the old command labelstudio-admin still works"
+  old_admin_links
+  note "Old command names still work: $(cd "$SBIN" 2>/dev/null && ls -d labelwerk-admin labelstudio-admin 2>/dev/null | tr '\n' ' ')"
   echo
 }
 
@@ -1230,21 +1256,25 @@ migrate_old_name() {
 uninstall() {
   bold "Uninstall"
   note "Removes the services and programs. Kept unless --purge: your data"
-  note "($VARLIB/labelwerk, $VARLIB/supvan-printer-app), settings ($DEFAULTS/...)"
+  note "($VARLIB/stickerbox, $VARLIB/supvan-printer-app), settings ($DEFAULTS/...)"
   note "and the supvan-cups source ($SRC)."
   echo
-  if [[ -f $UNITS/labelwerk.service || -d $OPT || -f $UNITS/labelstudio.service || -d $OLD_OPT ]] \
-     && ask "Remove Labelwerk (service and $OPT)?"; then
-    systemctl disable --now labelwerk 2>/dev/null || true
-    systemctl disable --now labelstudio 2>/dev/null || true    # the old name
-    rm -f "$UNITS/labelwerk.service" "$SBIN/labelwerk-admin" "$UNITS/labelstudio.service"
-    [[ -L $SBIN/labelstudio-admin ]] && rm -f "$SBIN/labelstudio-admin"
-    rm -rf "$OPT" "$OLD_OPT"
-    good "Labelwerk removed"
+  local o
+  if [[ -f $UNITS/stickerbox.service || -d $OPT ]] || old_install_found \
+     && ask "Remove Stickerbox (service and $OPT)?"; then
+    systemctl disable --now stickerbox 2>/dev/null || true
+    rm -f "$UNITS/stickerbox.service" "$SBIN/stickerbox-admin"
+    for o in "${OLD_NAMES[@]}"; do          # the earlier names
+      systemctl disable --now "$o" 2>/dev/null || true
+      rm -f "$UNITS/$o.service"; rm -rf "$P/opt/$o"
+      [[ -L $SBIN/$o-admin ]] && rm -f "$SBIN/$o-admin"
+    done
+    rm -rf "$OPT"
+    good "Stickerbox removed"
   fi
-  if [[ -f $AVAHI/services/labelwerk.service || -f $AVAHI/services/labelstudio.service ]] \
+  if [[ -f $AVAHI/services/stickerbox.service || -f $AVAHI/services/labelwerk.service || -f $AVAHI/services/labelstudio.service ]] \
      && ask "Remove the network name and announcement (restores the Avahi config)?"; then
-    rm -f "$AVAHI/services/labelwerk.service" "$AVAHI/services/labelstudio.service"
+    rm -f "$AVAHI/services/stickerbox.service" "$AVAHI/services/labelwerk.service" "$AVAHI/services/labelstudio.service"
     [[ -f $AVAHI/avahi-daemon.conf.orig ]] && mv "$AVAHI/avahi-daemon.conf.orig" "$AVAHI/avahi-daemon.conf"
     systemctl restart avahi-daemon 2>/dev/null || true
     good "Avahi restored"
@@ -1261,9 +1291,9 @@ uninstall() {
   if (( PURGE )); then
     echo
     bold "Purge"
-    ask "Delete templates, settings, queue and print history ($VARLIB/labelwerk, $DEFAULTS/labelwerk)?" \
-      && { rm -rf "$VARLIB/labelwerk" "$VARLIB/private/labelwerk" "$DEFAULTS/labelwerk" \
-                  "$VARLIB/labelstudio" "$VARLIB/private/labelstudio" "$DEFAULTS/labelstudio" "$DEFAULTS/labelstudio.bak"
+    ask "Delete templates, settings, queue and print history ($VARLIB/stickerbox, $DEFAULTS/stickerbox)?" \
+      && { rm -rf "$VARLIB/stickerbox" "$VARLIB/private/stickerbox" "$DEFAULTS/stickerbox"
+           for o in "${OLD_NAMES[@]}"; do rm -rf "$VARLIB/${o:?}" "$VARLIB/private/${o:?}" "$DEFAULTS/${o:?}" "$DEFAULTS/$o.bak"; done
            good "Deleted"; }
     ask "Delete the printer registration and settings ($VARLIB/supvan-printer-app, $DEFAULTS/supvan-printer-app)?" \
       && { rm -rf "$VARLIB/supvan-printer-app" "$DEFAULTS/supvan-printer-app" "$DEFAULTS/supvan-printer-app.bak"; good "Deleted"; }
@@ -1278,11 +1308,11 @@ uninstall() {
 # ============================================================ main
 if [[ -n $PRINTER_ACTION ]]; then
   [[ -f $UNITS/supvan-printer-app.service ]] || { echo "Install first: ./install.sh" >&2; exit 2; }
-  old_install_found && { echo "Run ./install.sh first: it moves the install under the old name (Label Studio) over." >&2; exit 2; }
+  old_install_found && { echo "Run ./install.sh first: it moves the install under an earlier name (Labelwerk, Label Studio) over." >&2; exit 2; }
   args=(printer "$PRINTER_ACTION")
   [[ -n $PRINTER_NAME ]] && args+=("$PRINTER_NAME")
   (( YES )) && args+=(--yes)
-  labelwerk-admin "${args[@]}" --supvan-env "$DEFAULTS/supvan-printer-app" --wait "${LW_PRINTER_WAIT:-60}"
+  stickerbox-admin "${args[@]}" --supvan-env "$DEFAULTS/supvan-printer-app" --wait "${SB_PRINTER_WAIT:-60}"
   exit $?
 fi
 if (( UNINSTALL )); then

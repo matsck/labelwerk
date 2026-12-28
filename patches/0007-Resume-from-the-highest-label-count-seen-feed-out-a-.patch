@@ -1,7 +1,7 @@
-From d9719fd8d2451ffa9d157ff20dfa4ae2f43c9462 Mon Sep 17 00:00:00 2001
-From: Labelwerk <labelwerk@localhost>
+From 9a4813739fa473d0166d8f20713063d15f013799 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
 Date: Fri, 11 Dec 2026 22:24:18 +0000
-Subject: [PATCH 07/20] Resume from the highest label count seen; feed out a
+Subject: [PATCH 07/22] Resume from the highest label count seen; feed out a
  label spoiled by the lid
 
 Tested on a T50M Pro: opening the lid mid-run makes the printer reset its
