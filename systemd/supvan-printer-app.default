@@ -54,13 +54,23 @@ SUPVAN_ROTATE=0
 # here if computers reach the printer under a router's name, e.g. labels.fritz.box.
 #SUPVAN_ALLOWED_HOSTS=
 
-# How to reach the printer: auto (USB, then Classic Bluetooth, then BLE) or
-# ble (BLE only; the T50 series answers BLE on its Classic address). BLE is
-# what Bluetooth proxies carry. Experimental. With ble, a printer paired over
-# Classic Bluetooth needs "Experimental = true" under [General] in
-# /etc/bluetooth/main.conf (then: systemctl restart bluetooth), so BlueZ
-# lets supvan-cups choose BLE.
+# How to reach the printer (experimental): auto (USB, then Classic Bluetooth,
+# then BLE, then Home Assistant), ble (BLE only; the T50 series answers BLE on
+# its Classic address) or ha (through Home Assistant's Bluetooth only). With
+# ble, a printer paired over Classic Bluetooth needs "Experimental = true"
+# under [General] in /etc/bluetooth/main.conf (then: systemctl restart
+# bluetooth), so BlueZ lets supvan-cups choose BLE.
 #SUPVAN_TRANSPORT=auto
+
+# Home Assistant, for printing through its Bluetooth (ESPHome proxies or its
+# adapter); needs the Stickerbox integration in Home Assistant and an access
+# token in /etc/credstore/supvan-printer-app.ha-token (root only, not here).
+# Plain http only.
+#SUPVAN_HA_URL=http://homeassistant.local:8123
+
+# Seconds a link through Home Assistant is kept after its last use, so a
+# proxy's connection slot is free in between (0 = stay connected).
+#SUPVAN_HA_IDLE=60
 
 # supvan-cups' own page (port 8631) has a form that writes a label size onto
 # blank RFID tags. Off; 1 = on (posts accepted only from that page itself).

@@ -6,14 +6,21 @@ and `./install.sh`.
 
 ## Unreleased
 
-- Experimental: `SUPVAN_TRANSPORT=ble` in `/etc/default/supvan-printer-app`
-  reaches the printer over Bluetooth Low Energy instead of Classic
-  Bluetooth (patch 23). The T50 series speaks both. This is the first step
-  towards printing through Home Assistant's Bluetooth proxies. Tested
-  printing on a T50M Pro. On a machine where the printer is paired over
-  Classic Bluetooth, BlueZ needs `Experimental = true` in
-  `/etc/bluetooth/main.conf`; supvan-cups then tells BlueZ to use BLE and
-  logs what to change if it can't.
+- Experimental: printing through Home Assistant's Bluetooth (patch 24). With
+  the Stickerbox integration for Home Assistant
+  (<https://github.com/matsck/stickerbox-ha>), supvan-cups reaches the
+  printer through an ESPHome Bluetooth proxy or Home Assistant's own
+  adapter: `SUPVAN_TRANSPORT=ha`, `SUPVAN_HA_URL` and an access token in
+  `/etc/credstore/supvan-printer-app.ha-token`. The link is held only while
+  printing or checking (`SUPVAN_HA_IDLE`, 60 s), so a proxy's connection
+  slot isn't taken all the time and the printer doesn't beep every 30 s.
+  `supvan-cli` takes `ha://<address>` too.
+- Experimental: `SUPVAN_TRANSPORT=ble` reaches the printer over Bluetooth
+  Low Energy instead of Classic Bluetooth (patch 23). The T50 series speaks
+  both. Tested printing on a T50M Pro. When BlueZ would pick Classic
+  Bluetooth for the printer, supvan-cups tells it to use BLE (this needs
+  `Experimental = true` in `/etc/bluetooth/main.conf`; the log says so if
+  it's missing).
 
 ## 1.1.0 (2026-12-27)
 
@@ -71,7 +78,7 @@ Entries below are from before the rename.
   such as Home Assistant; a headless mode with the API only.
 - **install.sh**: one script for first install, updates and uninstall; looks
   first, then asks per step; live view of every step.
-- **supvan-cups**: twenty-three patches (`patches/`, MIT) — continuous runs,
+- **supvan-cups**: twenty-four patches (`patches/`, MIT) — continuous runs,
   resuming interrupted jobs, cancelling, leaving labels out of a running job,
   printer details and log for local tools, several printers, and more.
 

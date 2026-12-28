@@ -11,6 +11,7 @@ IPP name (see [Useful commands](#useful-commands)).
 [Stickerbox](#stickerbox) · [Print queue](#print-queue) · [Several printers](#several-printers) ·
 [Rules](#rules-that-must-hold) · [Access](#access-login-and-keys) · [API](#http-api) ·
 [Scripts and Home Assistant](#printing-from-scripts-and-home-assistant) ·
+[Home Assistant's Bluetooth](#printing-through-home-assistants-bluetooth-experimental) ·
 [Browser side](#browser-side) · [Security](#security) · [Memory](#memory) · [mDNS](#network-names-avahi-mdns) ·
 [Printing from computers](#printing-from-computers) · [What happens when…](#what-happens-when) · [Troubleshooting](#troubleshooting) ·
 [Commands](#useful-commands) · [Testing](#development-and-testing)
@@ -28,7 +29,7 @@ IPP name (see [Useful commands](#useful-commands)).
                                     label printer   (RFID tag on the roll → label size)
 ```
 
-- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-three local
+- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-four local
   patches) is the printer driver: protocol, roll detection, holding jobs while
   the printer is off, and an IPP Everywhere printer any OS can use.
 - **Stickerbox** never talks to the printer. It renders labels at the
@@ -195,7 +196,9 @@ Behaviour:
 | `SUPVAN_IGNORE` | unset | *(patch 16)* Printers to leave alone — not paired, not added, forgotten if they were: comma-separated printer names (`/ipp/print/<name>`), Bluetooth names or addresses. `stickerbox-admin printer remove\|add` sets it. |
 | `SUPVAN_ALLOWED_HOSTS` | unset | *(patch 21)* Extra host names port 8631 answers to (comma-separated), besides IP addresses, names without a dot, `.local`, `.lan`, `.home.arpa`, `.internal`, `.localdomain` and the machine's name. Others get **421** — a web page can't reach the port under its own domain (DNS rebinding). |
 | `SUPVAN_MEDIA_FORM` | unset | *(patch 21)* `1` turns on supvan-cups' media form (`http://<vm>:8631/media/<name>`), which records a label size and writes it onto **blank** RFID tags (genuine tags are refused). Posts are accepted only from that page itself. Stickerbox doesn't use it. |
-| `SUPVAN_TRANSPORT` | `auto` | *(patch 23, experimental)* `auto`: USB, then Classic Bluetooth, then BLE. `ble`: BLE only - the T50 series answers BLE on its Classic address (service `e0ff`, which it doesn't advertise). A printer paired over Classic Bluetooth also needs `Experimental = true` under `[General]` in `/etc/bluetooth/main.conf`: supvan-cups then sets BlueZ's `PreferredBearer` to `le` itself. |
+| `SUPVAN_TRANSPORT` | `auto` | *(patches 23, 24, experimental)* `auto`: USB, then Classic Bluetooth, then BLE, then Home Assistant. `ble`: BLE only - the T50 series answers BLE on its Classic address (service `e0ff`, which it doesn't advertise). A printer paired over Classic Bluetooth also needs `Experimental = true` under `[General]` in `/etc/bluetooth/main.conf`: supvan-cups then sets BlueZ's `PreferredBearer` to `le` itself. `ha`: through Home Assistant's Bluetooth only, see [Printing through Home Assistant's Bluetooth](#printing-through-home-assistants-bluetooth-experimental). |
+| `SUPVAN_HA_URL` | unset | *(patch 24)* Home Assistant's address, e.g. `http://homeassistant.local:8123` (plain `http` only). With an access token in `/etc/credstore/supvan-printer-app.ha-token`, printers Home Assistant's Bluetooth sees can be used. |
+| `SUPVAN_HA_IDLE` | `60` | *(patch 24)* Seconds a link through Home Assistant is kept after its last use. `0` = stay connected (status checked every 30 s, but a proxy slot is taken all the time). |
 | `SUPVAN_HOST` | `0.0.0.0` | Listen address of port 8631. `127.0.0.1` = this machine only, not announced (patch 14); `install.sh --printing` sets it. |
 | `SUPVAN_MOCK` | unset | `1` = simulated printer, for testing: `SUPVAN_MOCK_FAIL`, `SUPVAN_MOCK_FAIL_AFTER` simulate failures, `SUPVAN_MOCK_DELAY_MS` makes a run take that long, `SUPVAN_MOCK_REMAINING` (230) and `SUPVAN_MOCK_BATTERY` (`low`/`usb`) set the simulated roll and battery; `SUPVAN_MOCK_PRINTERS=N` simulates N printers, `SUPVAN_MOCK_ROLLS=40x30,50x80,none` their rolls (`none` = untagged). |
 
@@ -229,6 +232,7 @@ Twenty-three commits on top of upstream `908430b`, in `patches/` (apply in order
 | 21 | `0021-Guard-the-IPP-port-against-requests-from-web-pages-…` | A web page opened on the network could make a browser print or cancel through port 8631 (a `text/plain` POST needs no CORS preflight and was parsed as IPP), read it via DNS rebinding, and post the media form. Now: local host names only, `Content-Type: application/ipp` required, foreign `Origin` refused, media form off unless `SUPVAN_MEDIA_FORM=1` |
 | 22 | `0022-Update-serde_json-and-tokio-…` | serde_json and tokio had security advisories (RUSTSEC-2026-0649, -0650, -0659, -0386); no route from the network, updated in `Cargo.lock` anyway |
 | 23 | `0023-Reach-a-printer-over-BLE-only-on-request-…` | The T50 series also speaks BLE, but doesn't advertise its service, so supvan-cups only ever used Classic Bluetooth. `SUPVAN_TRANSPORT=ble` uses BLE only and, for a printer paired over Classic Bluetooth, asks BlueZ to connect over BLE (first step towards Bluetooth proxies) |
+| 24 | `0024-Reach-printers-through-Home-Assistant-s-Bluetooth-…` | Reaches printers through Home Assistant's Bluetooth (an ESPHome Bluetooth proxy or its adapter) with the Stickerbox integration: `SUPVAN_TRANSPORT=ha`, `SUPVAN_HA_URL`, a token. The link is held only while printing or checking. `supvan-cli … ha://<address>` too |
 
 Each patch's commit message explains the why and how in detail
 (`git -C /opt/supvan-cups log`, or the top of each `.patch` file). What you
@@ -288,12 +292,12 @@ raster page 0: 8000x16000 dots is more than 40000000 pixels
 
 ## Updating supvan-cups (git)
 
-`/opt/supvan-cups` is upstream plus our twenty-three commits.
+`/opt/supvan-cups` is upstream plus our twenty-four commits.
 
 ```bash
 cd /opt/supvan-cups
 git status                 # must be clean
-git log --oneline -23      # our twenty-three commits on top of upstream
+git log --oneline -24      # our twenty-four commits on top of upstream
 git fetch origin
 git rebase origin/master   # replays our commits onto the new upstream
 make build
@@ -316,7 +320,7 @@ make build && systemctl stop supvan-printer-app && make install && systemctl sta
 ```
 
 "Patch does not apply" / "already exists": `git am --abort`, then compare
-`git log --oneline -23` with the `patches/` folder — that patch is probably
+`git log --oneline -24` with the `patches/` folder — that patch is probably
 already in.
 
 From scratch: `install.sh` on a fresh server, or by hand: clone upstream,
@@ -720,6 +724,7 @@ below is covered by the attack suites in `tests/`.
 | TCP 8631 | supvan-cups (IPP) | `--printing local` (default for new installs): this machine only; `--printing network`: IPP clients on the LAN, no login — print dialogs (deprecated); web pages can't use it through a browser (patch 21) |
 | UDP 5353 | mDNS (Avahi, supvan-cups) | LAN only (link-local multicast) |
 | TCP 8632 | supvan-cups printer details, log lines, job progress; leave labels out of a job | **This machine only** (bound to 127.0.0.1) |
+| Outgoing, TCP 8123 | supvan-cups → Home Assistant (only with `SUPVAN_HA_URL`) | Nothing listens: supvan-cups connects out to Home Assistant's websocket API with a token |
 
 Port 8631 has no login of its own: with `--printing network`, any IPP
 client on the LAN can print, check, list and cancel jobs. New installs use
@@ -935,6 +940,73 @@ rest_command:
 answer is `{"queued": {…its queue entry, with "id"…}, "labels": N}`;
 `GET /api/queue` shows how it went. There is no "print this template with these values" call yet: the label has
 to be made into an image first.
+
+## Printing through Home Assistant's Bluetooth (experimental)
+
+Home Assistant talks Bluetooth Low Energy through its own adapter or through
+ESPHome Bluetooth proxies anywhere in the house. With the Stickerbox
+integration installed in Home Assistant, supvan-cups can use that: the
+printer then doesn't have to be in range of the Stickerbox machine, only of
+a proxy. The T50 series speaks BLE as well as Classic Bluetooth (tested:
+printing, runs of several labels, darkness test, lid opened mid-run).
+
+How it fits together: supvan-cups connects out to Home Assistant's websocket
+API and logs in with an access token. The integration adds three commands
+there: list the printers Home Assistant sees, open a link to one, write to
+it. Home Assistant picks the adapter or proxy that hears the printer best.
+Everything else (the print protocol, resuming, darkness) stays in
+supvan-cups.
+
+**Connection slots.** A proxy has only a few connection slots, and every new
+connection makes the printer beep. So a link is opened for a print (or the
+first check at start, or Identify) and closed `SUPVAN_HA_IDLE` seconds (60)
+after its last use. The 30-second status checks leave such a printer alone;
+its details (roll, labels left, battery) are read after every print and show
+as last known in between (`"parked": true` in `status.json`). A roll changed
+while nothing prints shows up with the next print. `SUPVAN_HA_IDLE=0` keeps
+the link open instead, like a local Bluetooth printer. A printer that was
+off when the service started (so Home Assistant didn't list it) is looked up
+again when it's needed, at most every 30 s: switch it on and print.
+
+**Setting it up:**
+
+1. In Home Assistant: install the Stickerbox integration
+   (<https://github.com/matsck/stickerbox-ha>, through HACS) and add it under
+   Settings → Devices & services. The proxy that hears the printer must
+   allow active connections (ESPHome: `bluetooth_proxy: active: true`, the
+   default).
+2. In Home Assistant: your profile → Security → *Long-lived access tokens* →
+   create one (an administrator's: the commands are admin-only).
+3. On the Stickerbox machine, store the token so only root can read it:
+
+   ```bash
+   install -d -m 0700 /etc/credstore
+   ( umask 077; read -rsp "Token: " T; echo; printf '%s' "$T" > /etc/credstore/supvan-printer-app.ha-token )
+   ```
+
+4. In `/etc/default/supvan-printer-app`:
+
+   ```bash
+   SUPVAN_TRANSPORT=ha
+   SUPVAN_HA_URL=http://homeassistant.local:8123
+   ```
+
+   then `systemctl restart supvan-printer-app`. The log shows `ha discover:
+   found T0… through Home Assistant`, then `linked to … through Home
+   Assistant` and, a minute later, `releasing the link`.
+
+`supvan-cli probe ha://A4:93:40:…` (with `SUPVAN_HA_URL` set in the shell)
+checks the path by hand.
+
+**Security.** The token is an administrator's token for Home Assistant: it
+is kept in a root-only file (handed to the service as a systemd credential),
+not in the settings file. The connection is plain `http` (Home Assistant's
+own local address); like Home Assistant's own web page on `http`, the token
+crosses the local network unencrypted. `https` addresses are refused for
+now. Everything Home Assistant sends is checked before use (message size,
+hex, lengths, timeouts), and the integration accepts only well-formed
+requests from administrators, at most four printer links at once, and each
+link only from the connection that opened it.
 
 ## What happens when…
 

@@ -1,4 +1,4 @@
-From 687976a7e939e648d6f66b708f479a8e3d3823cb Mon Sep 17 00:00:00 2001
+From 49cd2cadc9f53843f7f0488e7e4860e0174dd15a Mon Sep 17 00:00:00 2001
 From: Stickerbox <stickerbox@localhost>
 Date: Mon, 28 Dec 2026 11:40:21 +0000
 Subject: [PATCH] Reach a printer over BLE only, on request
@@ -14,13 +14,14 @@ discovery found or else the Classic one. The default (auto) is unchanged:
 USB, then Classic Bluetooth, then BLE. The order is now a plain function
 with tests.
 
-A printer paired over Classic Bluetooth would still be connected over
-Classic: BlueZ always uses the only bearer a device is paired on, and the
-GATT lookup then finds nothing. So before connecting, a paired printer gets
-BlueZ's PreferredBearer set to "le" (after a short LE scan if BlueZ hasn't
-seen it advertise yet). BlueZ offers that property only with
-Experimental = true; without it the log says what to change. Unpaired
-(BLE-only) printers skip this.
+A dual-mode printer can still be connected over Classic: BlueZ uses the
+only bearer a device is paired on, or else the one that saw it last, and
+the GATT lookup then finds nothing. So before connecting, whenever BlueZ
+offers PreferredBearer for the printer, it is set to "le". BlueZ offers
+that property only with Experimental = true; for a printer paired over
+Classic (which can't work without it) a short LE scan runs first if needed,
+and the log says what to change if it is still missing. Printers BlueZ
+doesn't offer it for and that aren't paired (BLE-only ones) skip this.
 
 This is the first step towards printing through Bluetooth proxies, which
 only carry BLE.
@@ -28,8 +29,8 @@ only carry BLE.
  Cargo.lock                      |   1 +
  crates/supvan-app/src/device.rs | 121 ++++++++++++++++++++++++++++----
  crates/supvan-proto/Cargo.toml  |   4 +-
- crates/supvan-proto/src/ble.rs  | 106 ++++++++++++++++++++++++++++
- 4 files changed, 217 insertions(+), 15 deletions(-)
+ crates/supvan-proto/src/ble.rs  | 109 ++++++++++++++++++++++++++++
+ 4 files changed, 220 insertions(+), 15 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 64a731f..93e149f 100644
@@ -199,7 +200,7 @@ index 1eee860..3ac7724 100644
 -ble = ["dep:bluer", "dep:futures-util"]
 +ble = ["dep:bluer", "dep:futures-util", "dep:dbus"]
 diff --git a/crates/supvan-proto/src/ble.rs b/crates/supvan-proto/src/ble.rs
-index ed85790..7d91d3e 100644
+index ed85790..62d1764 100644
 --- a/crates/supvan-proto/src/ble.rs
 +++ b/crates/supvan-proto/src/ble.rs
 @@ -126,6 +126,7 @@ mod imp {
@@ -210,7 +211,7 @@ index ed85790..7d91d3e 100644
              connect_with_retry(&device).await?;
              // Trusted lets BlueZ re-establish the link later without an agent,
              // matching what the classic path does after pairing.
-@@ -210,6 +211,111 @@ mod imp {
+@@ -210,6 +211,114 @@ mod imp {
          Ok(())
      }
  
@@ -242,21 +243,18 @@ index ed85790..7d91d3e 100644
 +        .map_err(|e| e.to_string())?
 +    }
 +
-+    /// A printer that speaks both classic Bluetooth and BLE on one address
-+    /// and is paired over classic: BlueZ always connects a device over the
-+    /// only bearer it is paired on, so `Connect()` opens classic Bluetooth
-+    /// and finds no GATT services. Ask BlueZ to use LE instead.
++    /// A printer that speaks both classic Bluetooth and BLE on one address:
++    /// BlueZ connects it over classic when it is paired only over classic
++    /// (always), or when classic saw it last ("last-seen"). `Connect()` then
++    /// finds no GATT services. So whenever BlueZ offers `PreferredBearer`
++    /// for the device, set it to "le".
 +    ///
-+    /// BlueZ (5.80+) offers `PreferredBearer` only with `Experimental = true`
-+    /// and only once it has seen the device over both bearers, so listen for
-+    /// LE advertisements first if it isn't offered yet. Never fails: if it
-+    /// can't be set, the connect below fails with the usual errors and the
-+    /// log says what to change. Unpaired devices (BLE-only printers, which
-+    /// are never bonded) don't need it and skip this.
++    /// BlueZ (5.80+) offers the property only with `Experimental = true`
++    /// and only once it has seen the device over both bearers. For a printer
++    /// paired over classic, which can't work without it, listen for LE
++    /// advertisements if it isn't offered yet, and log what to change if it
++    /// still isn't. Never fails: the connect below reports the error.
 +    async fn prefer_le(adapter: &Adapter, device: &Device, addr: Address) {
-+        if !device.is_paired().await.unwrap_or(false) {
-+            return;
-+        }
 +        let path = format!(
 +            "/org/bluez/{}/dev_{}",
 +            adapter.name(),
@@ -264,6 +262,12 @@ index ed85790..7d91d3e 100644
 +        );
 +        let mut current = bearer(path.clone(), None).await;
 +        if current.is_err() {
++            // An unpaired printer BlueZ doesn't offer the setting for is
++            // BLE-only, or "last-seen" picks LE after discovery's LE scan:
++            // nothing to do, and no reason to make it wait for a scan.
++            if !device.is_paired().await.unwrap_or(false) {
++                return;
++            }
 +            current = scan_until_bearer(adapter, &path).await;
 +        }
 +        match current {

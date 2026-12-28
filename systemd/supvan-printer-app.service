@@ -15,6 +15,12 @@ Environment=MALLOC_MMAP_THRESHOLD_=131072
 Restart=on-failure
 RestartSec=5
 
+# Access token for printing through Home Assistant (SUPVAN_HA_URL), from
+# /etc/credstore/supvan-printer-app.ha-token, root only. Nothing happens when
+# the file doesn't exist. Needs systemd 254+; older ones ignore the line and
+# supvan-cups reads the file itself.
+ImportCredential=supvan-printer-app.ha-token
+
 # Keep the registered printer across reboots (otherwise it lands in /tmp).
 Environment=XDG_STATE_HOME=/var/lib/supvan-printer-app
 StateDirectory=supvan-printer-app

@@ -1,0 +1,2286 @@
+From 8eb27e6ccf8459ab093174795ed51035571de87b Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
+Date: Mon, 28 Dec 2026 12:39:09 +0000
+Subject: [PATCH] Reach printers through Home Assistant's Bluetooth
+ (SUPVAN_TRANSPORT=ha)
+
+Home Assistant talks BLE through its own adapter or through ESPHome
+Bluetooth proxies anywhere in the house. With the Stickerbox integration
+installed, Home Assistant's websocket API gets three commands
+(stickerbox/printers, stickerbox/connect, stickerbox/write) that list
+printers, open a GATT link and pass bytes through it. supvan-cups is the
+client: SUPVAN_HA_URL plus an access token (SUPVAN_HA_TOKEN, a systemd
+credential, or /etc/credstore/supvan-printer-app.ha-token).
+
+- supvan-proto: HaClient (websocket, Home Assistant's auth handshake) and
+  HaPipe, one more SppPipe over the link. Data frames are pipelined (up to
+  four in flight); a command waits for them, then for its notification.
+  Everything from Home Assistant is checked: unknown messages ignored,
+  notifications capped and hex-checked, every request has a timeout, a
+  dropped link fails at once. Plain ws:// only, no TLS (local network or a
+  Home Assistant app's internal network); https is refused with a message.
+- supvan-discover: printers Home Assistant sees, filtered by the usual name
+  and address rules.
+- supvan-app: SUPVAN_TRANSPORT=ha (Home Assistant only, no local scan);
+  auto tries Home Assistant last. A link through Home Assistant is opened
+  for a print or a check and released after SUPVAN_HA_IDLE seconds unused
+  (default 60, 0 = stay connected), so a proxy slot isn't held and the
+  printer doesn't beep every 30 s. After a first check the regular status
+  polls leave such a printer alone (its details refresh after each print);
+  status.json marks it "parked" while no link is open. A registered
+  printer that was off at start (so Home Assistant didn't list it) is
+  looked up again when it's needed, at most every 30 s.
+- supvan-cli: ha://<address> targets.
+
+Tested against a fake Home Assistant in the unit tests, and end to end
+against the real integration in a test Home Assistant (2026.2 and 2026.10).
+---
+ Cargo.lock                           | 141 +++-
+ crates/supvan-app/Cargo.toml         |   5 +-
+ crates/supvan-app/src/device.rs      | 166 ++++-
+ crates/supvan-app/src/ha_link.rs     | 227 +++++++
+ crates/supvan-app/src/info.rs        |  15 +
+ crates/supvan-app/src/ipp_server.rs  |  71 +-
+ crates/supvan-app/src/main.rs        |   2 +
+ crates/supvan-cli/Cargo.toml         |   5 +-
+ crates/supvan-cli/src/args.rs        |   3 +-
+ crates/supvan-cli/src/main.rs        |  27 +
+ crates/supvan-discover/Cargo.toml    |   2 +
+ crates/supvan-discover/src/ha.rs     |  40 ++
+ crates/supvan-discover/src/lib.rs    |   2 +
+ crates/supvan-discover/src/models.rs |  19 +-
+ crates/supvan-proto/Cargo.toml       |   7 +-
+ crates/supvan-proto/src/ble.rs       |   4 +-
+ crates/supvan-proto/src/error.rs     |   5 +
+ crates/supvan-proto/src/ha.rs        | 976 +++++++++++++++++++++++++++
+ crates/supvan-proto/src/lib.rs       |   1 +
+ crates/supvan-proto/src/printer.rs   |   9 +
+ 20 files changed, 1703 insertions(+), 24 deletions(-)
+ create mode 100644 crates/supvan-app/src/ha_link.rs
+ create mode 100644 crates/supvan-discover/src/ha.rs
+ create mode 100644 crates/supvan-proto/src/ha.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 93e149f..ae2beb9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -47,7 +47,7 @@ version = "1.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
+ dependencies = [
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -58,7 +58,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
+ dependencies = [
+  "anstyle",
+  "once_cell_polyfill",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -148,6 +148,15 @@ version = "2.13.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
+ 
++[[package]]
++name = "block-buffer"
++version = "0.12.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
++dependencies = [
++ "hybrid-array",
++]
++
+ [[package]]
+ name = "bluer"
+ version = "0.17.4"
+@@ -231,6 +240,17 @@ version = "0.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+ 
++[[package]]
++name = "chacha20"
++version = "0.10.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "rand_core",
++]
++
+ [[package]]
+ name = "clap"
+ version = "4.6.1"
+@@ -277,6 +297,30 @@ version = "1.0.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
+ 
++[[package]]
++name = "const-oid"
++version = "0.10.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
++
++[[package]]
++name = "cpufeatures"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
++dependencies = [
++ "libc",
++]
++
++[[package]]
++name = "crypto-common"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
++dependencies = [
++ "hybrid-array",
++]
++
+ [[package]]
+ name = "custom_debug"
+ version = "0.6.2"
+@@ -334,6 +378,12 @@ dependencies = [
+  "syn 2.0.118",
+ ]
+ 
++[[package]]
++name = "data-encoding"
++version = "2.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
++
+ [[package]]
+ name = "dbus"
+ version = "0.9.11"
+@@ -419,6 +469,17 @@ dependencies = [
+  "syn 2.0.118",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.11.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
++dependencies = [
++ "block-buffer",
++ "const-oid",
++ "crypto-common",
++]
++
+ [[package]]
+ name = "displaydoc"
+ version = "0.2.6"
+@@ -629,6 +690,7 @@ dependencies = [
+  "cfg-if",
+  "libc",
+  "r-efi 6.0.0",
++ "rand_core",
+ ]
+ 
+ [[package]]
+@@ -694,6 +756,15 @@ version = "1.0.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+ 
++[[package]]
++name = "hybrid-array"
++version = "0.4.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
++dependencies = [
++ "typenum",
++]
++
+ [[package]]
+ name = "hyper"
+ version = "1.10.1"
+@@ -1209,6 +1280,23 @@ version = "6.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+ 
++[[package]]
++name = "rand"
++version = "0.10.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
++dependencies = [
++ "chacha20",
++ "getrandom 0.4.3",
++ "rand_core",
++]
++
++[[package]]
++name = "rand_core"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
++
+ [[package]]
+ name = "redox_syscall"
+ version = "0.5.18"
+@@ -1340,6 +1428,17 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "sha1"
++version = "0.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
++]
++
+ [[package]]
+ name = "shlex"
+ version = "2.0.1"
+@@ -1376,7 +1475,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
+ dependencies = [
+  "libc",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -1480,8 +1579,10 @@ dependencies = [
+  "liblzma",
+  "liblzma-sys",
+  "log",
++ "serde_json",
+  "thiserror 2.0.18",
+  "tokio",
++ "tokio-tungstenite",
+  "uuid",
+ ]
+ 
+@@ -1601,6 +1702,18 @@ dependencies = [
+  "tokio",
+ ]
+ 
++[[package]]
++name = "tokio-tungstenite"
++version = "0.30.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
++dependencies = [
++ "futures-util",
++ "log",
++ "tokio",
++ "tungstenite",
++]
++
+ [[package]]
+ name = "tokio-util"
+ version = "0.7.18"
+@@ -1714,6 +1827,28 @@ dependencies = [
+  "once_cell",
+ ]
+ 
++[[package]]
++name = "tungstenite"
++version = "0.30.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
++dependencies = [
++ "bytes",
++ "data-encoding",
++ "http",
++ "httparse",
++ "log",
++ "rand",
++ "sha1",
++ "thiserror 2.0.18",
++]
++
++[[package]]
++name = "typenum"
++version = "1.20.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.24"
+diff --git a/crates/supvan-app/Cargo.toml b/crates/supvan-app/Cargo.toml
+index 7c9d20f..45537fc 100644
+--- a/crates/supvan-app/Cargo.toml
++++ b/crates/supvan-app/Cargo.toml
+@@ -38,6 +38,9 @@ futures-util = { version = "0.3", optional = true }
+ [features]
+ # BLE is on by default so the app ships GATT support out of the box; disable
+ # with --no-default-features for a BlueZ-free build.
+-default = ["ble"]
++default = ["ble", "ha"]
+ # Enables BLE GATT discovery (LE scan) and the proto BLE transport.
+ ble = ["dep:bluer", "dep:futures-util", "supvan-proto/ble", "supvan-discover/ble"]
++# Reach printers through Home Assistant's Bluetooth (local adapter or ESPHome
++# Bluetooth proxies) with the Stickerbox integration.
++ha = ["supvan-proto/ha", "supvan-discover/ha"]
+diff --git a/crates/supvan-app/src/device.rs b/crates/supvan-app/src/device.rs
+index 4139038..a64dbb4 100644
+--- a/crates/supvan-app/src/device.rs
++++ b/crates/supvan-app/src/device.rs
+@@ -4,7 +4,7 @@
+ //! Bluetooth and BLE candidates by the printer's self-reported name and
+ //! registers a per-name transport map via [`register_supvan`]. At open time
+ //! [`open_uri`] resolves the name to USB (preferred when present), then
+-//! Bluetooth, then BLE.
++//! Bluetooth, then BLE, then Home Assistant's Bluetooth.
+ //!
+ //! Wireless connections are cached per address: reopening reuses the link
+ //! instead of redialing the printer, which would beep on every connect. Each
+@@ -35,6 +35,8 @@ type ConnCache = LazyLock<Mutex<HashMap<String, SharedPrinter>>>;
+ static BT_CONNS: ConnCache = LazyLock::new(Default::default);
+ #[cfg(feature = "ble")]
+ static BLE_CONNS: ConnCache = LazyLock::new(Default::default);
++#[cfg(feature = "ha")]
++static HA_CONNS: ConnCache = LazyLock::new(Default::default);
+ 
+ /// Reuse the cached connection to `addr` if it still answers, else `dial` a
+ /// new one and cache it.
+@@ -106,6 +108,106 @@ async fn open_ble(addr: &str) -> Option<KsDevice> {
+     None
+ }
+ 
++/// A printer through Home Assistant's Bluetooth, by address.
++#[cfg(feature = "ha")]
++async fn open_ha(addr: &str) -> Option<KsDevice> {
++    let Some(cfg) = crate::ha_link::config() else {
++        log::warn!(
++            "device: {addr} is reachable through Home Assistant, but SUPVAN_HA_URL or the token is missing"
++        );
++        return None;
++    };
++    crate::ha_link::start_reaper(release_idle_ha_links);
++    let printer = cached_or_dial(&HA_CONNS, addr, async || {
++        let p = Printer::open_ha(&cfg.url, &cfg.token, addr)
++            .await
++            .inspect_err(|e| {
++                log::error!("device: link to {addr} through Home Assistant failed: {e}")
++            })
++            .ok();
++        crate::ha_link::dialed(addr, p.is_some());
++        p
++    })
++    .await?;
++    crate::ha_link::touch(addr);
++    Some(KsDevice::real(printer))
++}
++
++#[cfg(not(feature = "ha"))]
++async fn open_ha(addr: &str) -> Option<KsDevice> {
++    log::warn!("device: {addr} registered through Home Assistant but the `ha` feature is off");
++    None
++}
++
++/// Close links through Home Assistant that nothing has used for `idle`.
++/// One still held (a print, a status check) counts as in use.
++#[cfg(feature = "ha")]
++fn release_idle_ha_links(idle: std::time::Duration) {
++    let mut conns = HA_CONNS.lock().unwrap();
++    conns.retain(|addr, printer| {
++        let in_use = Arc::strong_count(printer) > 1;
++        if crate::ha_link::expired(addr, in_use, idle) {
++            log::info!(
++                "device: releasing the link to {addr} through Home Assistant (unused for {}s)",
++                idle.as_secs()
++            );
++            false
++        } else {
++            true
++        }
++    });
++}
++
++/// A registered printer discovery didn't find at start (it was off, so Home
++/// Assistant didn't list it): ask Home Assistant again, at most every 30 s
++/// per printer, so a print works once the printer is switched on.
++#[cfg(feature = "ha")]
++async fn rediscover_through_ha(slug: &str) -> Option<SupvanTransports> {
++    use std::time::{Duration, Instant};
++    static LAST: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
++    if !matches!(*TRANSPORT, TransportPref::Ha | TransportPref::Auto) {
++        return None;
++    }
++    let cfg = crate::ha_link::config()?;
++    {
++        let mut last = LAST.lock().unwrap();
++        if last
++            .get(slug)
++            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
++        {
++            return None;
++        }
++        last.insert(slug.to_string(), Instant::now());
++    }
++    let found = supvan_discover::ha::list_candidates(&cfg.url, &cfg.token)
++        .await
++        .into_iter()
++        .find(|c| crate::ipp_server::slug(&c.name) == slug)?;
++    log::info!(
++        "device: {slug} is back, through Home Assistant at {}",
++        found.address
++    );
++    register_supvan(slug, None, None, None, Some(found.address));
++    SUPVAN_MAP.lock().unwrap().get(slug).cloned()
++}
++
++#[cfg(not(feature = "ha"))]
++async fn rediscover_through_ha(_slug: &str) -> Option<SupvanTransports> {
++    None
++}
++
++/// For a printer reached through Home Assistant: its address and whether a
++/// link is open right now. `None` for any other printer.
++#[cfg(feature = "ha")]
++pub fn ha_link(uri: &str) -> Option<(String, bool)> {
++    let slug = uri.strip_prefix(SUPVAN_SCHEME)?;
++    let entry = SUPVAN_MAP.lock().unwrap().get(slug).cloned()?;
++    let first = links(&entry, *TRANSPORT).into_iter().next()?;
++    let Link::Ha(addr) = first else { return None };
++    let open = HA_CONNS.lock().unwrap().contains_key(addr);
++    Some((addr.to_string(), open))
++}
++
+ /// A USB printer at a hidraw path. Not cached: reopening USB is silent.
+ fn open_usb(path: &str) -> Option<KsDevice> {
+     log::info!("device: opening {path}");
+@@ -144,6 +246,8 @@ struct SupvanTransports {
+     hidraw_path: Option<String>,
+     bt_address: Option<String>,
+     ble_address: Option<String>,
++    /// BLE address as Home Assistant sees it.
++    ha_address: Option<String>,
+ }
+ 
+ static SUPVAN_MAP: LazyLock<Mutex<HashMap<String, SupvanTransports>>> =
+@@ -156,6 +260,7 @@ pub fn register_supvan(
+     hidraw_path: Option<String>,
+     bt_address: Option<String>,
+     ble_address: Option<String>,
++    ha_address: Option<String>,
+ ) {
+     SUPVAN_MAP.lock().unwrap().insert(
+         slug.to_string(),
+@@ -163,6 +268,7 @@ pub fn register_supvan(
+             hidraw_path,
+             bt_address,
+             ble_address,
++            ha_address,
+         },
+     );
+ }
+@@ -176,29 +282,45 @@ pub enum TransportPref {
+     /// address as Classic Bluetooth, so the Classic address is used when
+     /// discovery found no BLE one: they don't advertise their GATT service.
+     Ble,
++    /// Through Home Assistant's Bluetooth only (`SUPVAN_HA_URL`); local
++    /// USB and Bluetooth are not scanned.
++    Ha,
+ }
+ 
+ static TRANSPORT: LazyLock<TransportPref> = LazyLock::new(|| {
+-    let pref = crate::env::parsed("SUPVAN_TRANSPORT", "auto or ble", |v| {
++    let pref = crate::env::parsed("SUPVAN_TRANSPORT", "auto, ble or ha", |v| {
+         match v.to_ascii_lowercase().as_str() {
+             "" | "auto" => Some(TransportPref::Auto),
+             "ble" => Some(TransportPref::Ble),
++            "ha" => Some(TransportPref::Ha),
+             _ => None,
+         }
+     })
+     .unwrap_or(TransportPref::Auto);
+-    if pref == TransportPref::Ble {
+-        log::info!("device: SUPVAN_TRANSPORT=ble - printers are reached over BLE only");
++    match pref {
++        TransportPref::Ble => {
++            log::info!("device: SUPVAN_TRANSPORT=ble - printers are reached over BLE only")
++        }
++        TransportPref::Ha => log::info!(
++            "device: SUPVAN_TRANSPORT=ha - printers are reached through Home Assistant only"
++        ),
++        TransportPref::Auto => {}
+     }
+     pref
+ });
+ 
++/// How printers are reached (`SUPVAN_TRANSPORT`).
++pub fn transport() -> TransportPref {
++    *TRANSPORT
++}
++
+ /// One way to reach a printer, in the order [`links`] returns them.
+ #[derive(Debug, PartialEq, Eq)]
+ enum Link<'a> {
+     Usb(&'a str),
+     Bt(&'a str),
+     Ble(&'a str),
++    Ha(&'a str),
+ }
+ 
+ /// The ways to try for `entry`, in order.
+@@ -211,20 +333,32 @@ fn links(entry: &SupvanTransports, pref: TransportPref) -> Vec<Link<'_>> {
+             .map(Link::Ble)
+             .into_iter()
+             .collect(),
++        TransportPref::Ha => entry
++            .ha_address
++            .as_deref()
++            .map(Link::Ha)
++            .into_iter()
++            .collect(),
+         TransportPref::Auto => {
+             let mut out = Vec::new();
+             out.extend(entry.hidraw_path.as_deref().map(Link::Usb));
+             out.extend(entry.bt_address.as_deref().map(Link::Bt));
+             out.extend(entry.ble_address.as_deref().map(Link::Ble));
++            out.extend(entry.ha_address.as_deref().map(Link::Ha));
+             out
+         }
+     }
+ }
+ 
+-/// Open `supvan://<slug>`: USB when present, else Bluetooth, else BLE - or
+-/// BLE only with `SUPVAN_TRANSPORT=ble`.
++/// Open `supvan://<slug>`: USB when present, else Bluetooth, else BLE, else
++/// through Home Assistant - or only BLE / only Home Assistant with
++/// `SUPVAN_TRANSPORT=ble` / `ha`.
+ async fn open_supvan(slug: &str) -> Option<KsDevice> {
+-    let entry = SUPVAN_MAP.lock().unwrap().get(slug).cloned()?;
++    let known = SUPVAN_MAP.lock().unwrap().get(slug).cloned();
++    let entry = match known {
++        Some(e) => e,
++        None => rediscover_through_ha(slug).await?,
++    };
+     let tries = links(&entry, *TRANSPORT);
+     if tries.is_empty() {
+         log::warn!("open_supvan: no transports for {slug}");
+@@ -234,6 +368,7 @@ async fn open_supvan(slug: &str) -> Option<KsDevice> {
+             Link::Usb(path) => open_usb(path),
+             Link::Bt(addr) => open_bt(addr).await,
+             Link::Ble(addr) => open_ble(addr).await,
++            Link::Ha(addr) => open_ha(addr).await,
+         };
+         if dev.is_some() {
+             return dev;
+@@ -252,6 +387,7 @@ mod tests {
+             hidraw_path: usb.then(|| "/dev/hidraw0".to_string()),
+             bt_address: bt.then(|| "A4:93:40:8B:97:E1".to_string()),
+             ble_address: ble.then(|| "A4:93:40:00:00:01".to_string()),
++            ha_address: None,
+         }
+     }
+ 
+@@ -281,4 +417,20 @@ mod tests {
+         // USB only: nothing to reach over BLE.
+         assert!(links(&entry(true, false, false), TransportPref::Ble).is_empty());
+     }
++
++    #[test]
++    fn home_assistant_comes_last_in_auto_and_alone_in_ha() {
++        let mut e = entry(false, true, false);
++        e.ha_address = Some("A4:93:40:8B:97:E1".to_string());
++        assert_eq!(
++            links(&e, TransportPref::Auto),
++            vec![Link::Bt("A4:93:40:8B:97:E1"), Link::Ha("A4:93:40:8B:97:E1")]
++        );
++        assert_eq!(
++            links(&e, TransportPref::Ha),
++            vec![Link::Ha("A4:93:40:8B:97:E1")]
++        );
++        // Not seen by Home Assistant: nothing to try in ha mode.
++        assert!(links(&entry(true, true, true), TransportPref::Ha).is_empty());
++    }
+ }
+diff --git a/crates/supvan-app/src/ha_link.rs b/crates/supvan-app/src/ha_link.rs
+new file mode 100644
+index 0000000..1211f6d
+--- /dev/null
++++ b/crates/supvan-app/src/ha_link.rs
+@@ -0,0 +1,227 @@
++//! Settings and connection lifetime for printers reached through Home
++//! Assistant (`SUPVAN_HA_URL`).
++//!
++//! A link through Home Assistant may run over an ESPHome Bluetooth proxy,
++//! which has only a few connection slots, and every new connection makes the
++//! printer beep. So such a link is opened for a print or a check, kept while
++//! it is used, and closed after `SUPVAN_HA_IDLE` seconds without use (default
++//! 60; `0` keeps it open like a local Bluetooth link). After a first check
++//! at start the 30-second status checks are skipped: the printer's details
++//! are refreshed after every print, and stay marked as last known in
++//! between, instead of a reconnect (and a beep) every 30 s.
++
++use std::collections::HashMap;
++use std::sync::{LazyLock, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// Where Home Assistant is and how to log in.
++pub struct HaConfig {
++    pub url: String,
++    pub token: String,
++}
++
++/// Where the token is looked for when `SUPVAN_HA_TOKEN` is unset: a systemd
++/// credential (`ImportCredential=` in the unit), then the credential store
++/// directly. Kept out of the settings file, which other users may read.
++const TOKEN_NAME: &str = "supvan-printer-app.ha-token";
++const CREDSTORE: &str = "/etc/credstore";
++/// Longest token accepted from a file (Home Assistant's are ~180 bytes).
++const MAX_TOKEN: u64 = 4096;
++
++fn read_token_file(path: &std::path::Path) -> Option<String> {
++    use std::io::Read;
++    let file = std::fs::File::open(path).ok()?;
++    let mut s = String::new();
++    file.take(MAX_TOKEN + 1).read_to_string(&mut s).ok()?;
++    if s.len() as u64 > MAX_TOKEN {
++        log::warn!(
++            "{}: longer than {MAX_TOKEN} bytes, not a Home Assistant token",
++            path.display()
++        );
++        return None;
++    }
++    let t = s.trim().to_string();
++    (!t.is_empty()).then_some(t)
++}
++
++fn load_token() -> Option<String> {
++    if let Ok(t) = std::env::var("SUPVAN_HA_TOKEN") {
++        let t = t.trim().to_string();
++        if !t.is_empty() {
++            return Some(t);
++        }
++    }
++    let mut paths = Vec::new();
++    if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
++        paths.push(std::path::Path::new(&dir).join(TOKEN_NAME));
++    }
++    paths.push(std::path::Path::new(CREDSTORE).join(TOKEN_NAME));
++    paths.iter().find_map(|p| read_token_file(p))
++}
++
++static CONFIG: LazyLock<Option<HaConfig>> = LazyLock::new(|| {
++    let url = std::env::var("SUPVAN_HA_URL").ok()?.trim().to_string();
++    if url.is_empty() {
++        return None;
++    }
++    if let Err(e) = supvan_proto::ha::websocket_url(&url) {
++        log::warn!("SUPVAN_HA_URL: {e}; printers through Home Assistant are off");
++        return None;
++    }
++    let Some(token) = load_token() else {
++        log::warn!(
++            "SUPVAN_HA_URL is set but there is no access token: put it in \
++             {CREDSTORE}/{TOKEN_NAME} (or SUPVAN_HA_TOKEN); printers through Home Assistant are off"
++        );
++        return None;
++    };
++    log::info!("ha: printers can be reached through Home Assistant at {url}");
++    Some(HaConfig { url, token })
++});
++
++/// The Home Assistant settings, if complete.
++pub fn config() -> Option<&'static HaConfig> {
++    CONFIG.as_ref()
++}
++
++const DEFAULT_IDLE: Duration = Duration::from_secs(60);
++
++/// How long an unused link is kept; `None` = kept open.
++pub fn idle() -> Option<Duration> {
++    static IDLE: LazyLock<Option<Duration>> = LazyLock::new(|| {
++        match crate::env::parsed("SUPVAN_HA_IDLE", "seconds (0 = stay connected)", |v| {
++            v.parse::<u64>().ok().filter(|s| *s <= 86_400)
++        }) {
++            Some(0) => None,
++            Some(s) => Some(Duration::from_secs(s)),
++            None => Some(DEFAULT_IDLE),
++        }
++    });
++    *IDLE
++}
++
++/// When each address's link was last in use.
++static LAST_USED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
++/// Addresses checked successfully since start.
++static CHECKED: LazyLock<Mutex<HashMap<String, ()>>> = LazyLock::new(Default::default);
++/// When a first check last failed, per address (to retry every few minutes
++/// instead of every 30 s while the printer is off).
++static LAST_FAILED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
++const RECHECK_AFTER_FAILURE: Duration = Duration::from_secs(300);
++
++pub fn touch(addr: &str) {
++    LAST_USED
++        .lock()
++        .unwrap()
++        .insert(addr.to_string(), Instant::now());
++}
++
++pub fn dialed(addr: &str, ok: bool) {
++    if ok {
++        CHECKED.lock().unwrap().insert(addr.to_string(), ());
++        LAST_FAILED.lock().unwrap().remove(addr);
++        touch(addr);
++    } else {
++        LAST_FAILED
++            .lock()
++            .unwrap()
++            .insert(addr.to_string(), Instant::now());
++    }
++}
++
++/// Whether a status check should leave the printer at `addr` alone: links
++/// are released when idle and the printer was checked once already (or
++/// failed a first check less than five minutes ago). Checks over a link that
++/// happens to be open are skipped too, so they never keep it open; the
++/// details are refreshed after every print instead.
++pub fn skip_check(addr: &str) -> bool {
++    if idle().is_none() {
++        return false;
++    }
++    if CHECKED.lock().unwrap().contains_key(addr) {
++        return true;
++    }
++    LAST_FAILED
++        .lock()
++        .unwrap()
++        .get(addr)
++        .is_some_and(|t| t.elapsed() < RECHECK_AFTER_FAILURE)
++}
++
++/// Whether a cached link to `addr` has gone unused for longer than `idle`,
++/// given whether something holds it right now (`in_use` keeps it fresh).
++pub fn expired(addr: &str, in_use: bool, idle: Duration) -> bool {
++    let mut last = LAST_USED.lock().unwrap();
++    let now = Instant::now();
++    if in_use {
++        last.insert(addr.to_string(), now);
++        return false;
++    }
++    let t = *last.entry(addr.to_string()).or_insert(now);
++    now.duration_since(t) >= idle
++}
++
++/// Start the task that releases idle links (once). `sweep` is called every
++/// few seconds with the idle limit.
++pub fn start_reaper(sweep: fn(Duration)) {
++    static STARTED: OnceLock<()> = OnceLock::new();
++    let Some(limit) = idle() else { return };
++    if STARTED.set(()).is_err() {
++        return;
++    }
++    tokio::spawn(async move {
++        let mut tick = tokio::time::interval(Duration::from_secs(5));
++        loop {
++            tick.tick().await;
++            sweep(limit);
++        }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn expiry_counts_from_the_last_use() {
++        let a = "test-expiry";
++        assert!(
++            !expired(a, false, Duration::from_secs(60)),
++            "first sight starts the clock"
++        );
++        assert!(expired(a, false, Duration::ZERO));
++        assert!(!expired(a, true, Duration::ZERO), "in use is never idle");
++        assert!(
++            !expired(a, false, Duration::from_secs(60)),
++            "use resets the clock"
++        );
++    }
++
++    #[test]
++    fn checks_skipped_after_a_first_check() {
++        let a = "test-parked";
++        if idle().is_none() {
++            return; // SUPVAN_HA_IDLE=0 in the environment
++        }
++        assert!(!skip_check(a), "never checked: check");
++        dialed(a, false);
++        assert!(skip_check(a), "failed a moment ago: wait");
++        dialed(a, true);
++        assert!(skip_check(a), "checked once: leave it to the prints");
++    }
++
++    #[test]
++    fn token_file_is_trimmed_and_bounded() {
++        let dir = std::env::temp_dir().join(format!("ha-token-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let p = dir.join("t");
++        std::fs::write(&p, "  abc.def \n").unwrap();
++        assert_eq!(read_token_file(&p).as_deref(), Some("abc.def"));
++        std::fs::write(&p, "\n \n").unwrap();
++        assert_eq!(read_token_file(&p), None);
++        std::fs::write(&p, "x".repeat(10_000)).unwrap();
++        assert_eq!(read_token_file(&p), None, "too long: refused, not cut");
++        assert_eq!(read_token_file(&dir.join("missing")), None);
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index b747c86..769252d 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -114,6 +114,9 @@ pub struct PrinterInfo {
+     pub device: DeviceDetails,
+     /// True for the simulated printer (`SUPVAN_MOCK`).
+     pub mock: bool,
++    /// Reached through Home Assistant and not connected right now: the
++    /// details are from `updated` and refresh with the next print.
++    pub parked: bool,
+ }
+ 
+ static INFO: LazyLock<Mutex<BTreeMap<String, PrinterInfo>>> = LazyLock::new(Default::default);
+@@ -140,6 +143,7 @@ pub fn record(
+     entry.updated = now();
+     entry.online = true;
+     entry.mock = mock;
++    entry.parked = false;
+     if let Some(s) = status {
+         entry.status = Some(StatusInfo::from(s));
+         // Lid open, roll out or used up: another roll may go in, so the
+@@ -167,6 +171,17 @@ pub fn set_offline(printer: &str) {
+     }
+ }
+ 
++/// Mark a printer reached through Home Assistant as (not) connected right
++/// now. Its details stay as last read.
++#[cfg(feature = "ha")]
++pub fn set_parked(printer: &str, parked: bool) {
++    if let Ok(mut map) = INFO.lock()
++        && let Some(entry) = map.get_mut(printer)
++    {
++        entry.parked = parked;
++    }
++}
++
+ /// Whether the device details still have to be read for this printer.
+ pub fn needs_details(printer: &str) -> bool {
+     INFO.lock()
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index 6eb9dc5..bcd3180 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -96,7 +96,7 @@ pub struct SupvanDeviceBackend;
+ 
+ /// Slugify a printer-reported name into something CUPS can use as a queue
+ /// name. Lowercase ASCII alphanumerics; everything else becomes a hyphen.
+-fn slug(name: &str) -> String {
++pub(crate) fn slug(name: &str) -> String {
+     let s: String = name
+         .chars()
+         .map(|c| {
+@@ -119,6 +119,31 @@ fn slug(name: &str) -> String {
+     }
+ }
+ 
++/// The printers Home Assistant's Bluetooth sees, as (address, name), when
++/// `SUPVAN_HA_URL` and a token are set.
++#[cfg(feature = "ha")]
++async fn ha_candidates(ha_only: bool) -> Vec<(String, String)> {
++    let Some(cfg) = crate::ha_link::config() else {
++        if ha_only {
++            log::warn!("discover: SUPVAN_TRANSPORT=ha, but SUPVAN_HA_URL or the token is missing");
++        }
++        return Vec::new();
++    };
++    supvan_discover::ha::list_candidates(&cfg.url, &cfg.token)
++        .await
++        .into_iter()
++        .map(|c| (c.address, c.name))
++        .collect()
++}
++
++#[cfg(not(feature = "ha"))]
++async fn ha_candidates(ha_only: bool) -> Vec<(String, String)> {
++    if ha_only {
++        log::warn!("discover: SUPVAN_TRANSPORT=ha, but this build has no Home Assistant support");
++    }
++    Vec::new()
++}
++
+ #[async_trait::async_trait]
+ impl DeviceBackend for SupvanDeviceBackend {
+     async fn list(&self) -> Vec<DiscoveredDevice> {
+@@ -143,7 +168,20 @@ impl DeviceBackend for SupvanDeviceBackend {
+         // USB reads the printer's serial over RETURN_MAT; BT and BLE take the
+         // advertised name, which is the same serial. BLE is a no-op without
+         // the `ble` feature.
+-        let supvan_discover::Candidates { usb, bt, ble } = supvan_discover::scan_all().await;
++        // SUPVAN_TRANSPORT=ha: Home Assistant only, local USB and Bluetooth
++        // are left alone.
++        let ha_only = crate::device::transport() == crate::device::TransportPref::Ha;
++        let supvan_discover::Candidates { usb, bt, ble } = if ha_only {
++            supvan_discover::Candidates {
++                usb: Vec::new(),
++                bt: Vec::new(),
++                ble: Vec::new(),
++            }
++        } else {
++            supvan_discover::scan_all().await
++        };
++        // (address, name) of the printers Home Assistant's Bluetooth sees.
++        let ha: Vec<(String, String)> = ha_candidates(ha_only).await;
+ 
+         // Group by printer-reported name. USB candidates carry their
+         // `device_sn` (parsed from `RETURN_MAT` at offset 40); BT and BLE carry
+@@ -158,6 +196,7 @@ impl DeviceBackend for SupvanDeviceBackend {
+             Option<UsbCandidate>,
+             Option<BtCandidate>,
+             Option<BleCandidate>,
++            Option<String>,
+         );
+         let mut by_name: BTreeMap<String, Group> = BTreeMap::new();
+         for u in usb {
+@@ -172,15 +211,18 @@ impl DeviceBackend for SupvanDeviceBackend {
+             let key = e.name.clone();
+             by_name.entry(key).or_default().2 = Some(e);
+         }
++        for (address, name) in ha {
++            by_name.entry(name).or_default().3 = Some(address);
++        }
+ 
+         let usb_only: Vec<String> = by_name
+             .iter()
+-            .filter(|(_, (u, b, e))| u.is_some() && b.is_none() && e.is_none())
++            .filter(|(_, (u, b, e, h))| u.is_some() && b.is_none() && e.is_none() && h.is_none())
+             .map(|(k, _)| k.clone())
+             .collect();
+         let bt_only: Vec<String> = by_name
+             .iter()
+-            .filter(|(_, (u, b, e))| u.is_none() && b.is_some() && e.is_none())
++            .filter(|(_, (u, b, e, h))| u.is_none() && b.is_some() && e.is_none() && h.is_none())
+             .map(|(k, _)| k.clone())
+             .collect();
+         if usb_only.len() == 1 && bt_only.len() == 1 {
+@@ -194,7 +236,7 @@ impl DeviceBackend for SupvanDeviceBackend {
+         }
+ 
+         let mut out = Vec::new();
+-        for (name, (usb, bt, ble)) in by_name {
++        for (name, (usb, bt, ble, ha)) in by_name {
+             // USB reports its model over the wire; BT and BLE only give us the
+             // advertised serial name, which the registry maps back to a model.
+             let model = usb
+@@ -203,7 +245,11 @@ impl DeviceBackend for SupvanDeviceBackend {
+                 .or_else(|| models::bt_model_for_name(&name).map(str::to_string))
+                 .unwrap_or_else(|| "T50 Series".to_string());
+             let info = format!("Supvan {model} {name}");
+-            let address = bt.as_ref().map(|b| b.address.as_str()).unwrap_or("");
++            let address = bt
++                .as_ref()
++                .map(|b| b.address.as_str())
++                .or(ha.as_deref())
++                .unwrap_or("");
+             if supvan_discover::is_ignored(&[&name, &info, address]) {
+                 log::info!("discover: {name} is on the ignore list (SUPVAN_IGNORE), not adding it");
+                 continue;
+@@ -212,10 +258,11 @@ impl DeviceBackend for SupvanDeviceBackend {
+             let uri = format!("{}{slug}", crate::device::SUPVAN_SCHEME);
+             let device_id = format!("MFG:Supvan;MDL:{model};CMD:SUPVAN;");
+             log::info!(
+-                "discover: emitting {uri} (usb={}, bt={}, ble={})",
++                "discover: emitting {uri} (usb={}, bt={}, ble={}, ha={})",
+                 usb.is_some(),
+                 bt.is_some(),
+                 ble.is_some(),
++                ha.is_some(),
+             );
+             // Register the name → transport mapping so open_supvan can resolve it.
+             crate::device::register_supvan(
+@@ -223,6 +270,7 @@ impl DeviceBackend for SupvanDeviceBackend {
+                 usb.as_ref().map(|u| u.hidraw_path.clone()),
+                 bt.as_ref().map(|b| b.address.clone()),
+                 ble.as_ref().map(|e| e.address.clone()),
++                ha.clone(),
+             );
+             out.push(DiscoveredDevice {
+                 info,
+@@ -234,6 +282,15 @@ impl DeviceBackend for SupvanDeviceBackend {
+     }
+ 
+     async fn poll_status(&self, config: &PrinterConfig) -> Option<PollStatus> {
++        // Through Home Assistant: no reconnect (and beep) every 30 s. The
++        // details are refreshed after each print; `None` keeps the state.
++        #[cfg(feature = "ha")]
++        if let Some((addr, open)) = crate::device::ha_link(&config.device_uri)
++            && crate::ha_link::skip_check(&addr)
++        {
++            crate::info::set_parked(&config.name, !open);
++            return None;
++        }
+         let Some(dev) = crate::device::open_uri(&config.device_uri).await else {
+             // Device unreachable (powered off / unplugged / BT down). Report
+             // OFFLINE so the framework marks us printer-state=stopped and CUPS
+diff --git a/crates/supvan-app/src/main.rs b/crates/supvan-app/src/main.rs
+index 6a70b5a..73b4fe6 100644
+--- a/crates/supvan-app/src/main.rs
++++ b/crates/supvan-app/src/main.rs
+@@ -13,6 +13,8 @@ mod device;
+ mod dump;
+ mod env;
+ mod guard;
++#[cfg(feature = "ha")]
++mod ha_link;
+ mod info;
+ mod ipp_job;
+ mod ipp_server;
+diff --git a/crates/supvan-cli/Cargo.toml b/crates/supvan-cli/Cargo.toml
+index 425756b..f6f45b9 100644
+--- a/crates/supvan-cli/Cargo.toml
++++ b/crates/supvan-cli/Cargo.toml
+@@ -11,7 +11,10 @@ clap = { version = "4", features = ["derive"] }
+ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+ 
+ [features]
+-default = []
++default = ["ha"]
+ # BLE GATT transport for `ble://<address>` targets (E11/E12-class printers).
+ # Off by default: it pulls in bluer and BlueZ build dependencies.
+ ble = ["supvan-proto/ble", "supvan-discover/ble"]
++# `ha://<address>` targets: through Home Assistant's Bluetooth (Stickerbox
++# integration). Plain websocket client, no BlueZ needed.
++ha = ["supvan-proto/ha"]
+diff --git a/crates/supvan-cli/src/args.rs b/crates/supvan-cli/src/args.rs
+index e419cf1..c7322f1 100644
+--- a/crates/supvan-cli/src/args.rs
++++ b/crates/supvan-cli/src/args.rs
+@@ -8,7 +8,8 @@ use supvan_proto::status::DEFAULT_LABEL_GAP_MM;
+ /// Which printer to talk to.
+ #[derive(clap::Args)]
+ pub struct Target {
+-    /// Bluetooth address, `ble://<address>`, or /dev/hidrawN path
++    /// Bluetooth address, `ble://<address>`, `ha://<address>` (through Home
++    /// Assistant: SUPVAN_HA_URL and SUPVAN_HA_TOKEN), or /dev/hidrawN path
+     pub target: String,
+ }
+ 
+diff --git a/crates/supvan-cli/src/main.rs b/crates/supvan-cli/src/main.rs
+index f56e403..7517c4e 100644
+--- a/crates/supvan-cli/src/main.rs
++++ b/crates/supvan-cli/src/main.rs
+@@ -193,7 +193,34 @@ impl Command {
+     }
+ }
+ 
++/// `ha://<address>`: through Home Assistant at `SUPVAN_HA_URL`, with the
++/// token from `SUPVAN_HA_TOKEN` or the service's credential file.
++#[cfg(feature = "ha")]
++async fn connect_ha(addr: &str) -> Result<Printer, Box<dyn Error>> {
++    let url = std::env::var("SUPVAN_HA_URL")
++        .map_err(|_| "ha:// needs SUPVAN_HA_URL (e.g. http://homeassistant.local:8123)")?;
++    let token = match std::env::var("SUPVAN_HA_TOKEN") {
++        Ok(t) => t,
++        Err(_) => std::fs::read_to_string("/etc/credstore/supvan-printer-app.ha-token").map_err(
++            |_| "ha:// needs SUPVAN_HA_TOKEN or /etc/credstore/supvan-printer-app.ha-token",
++        )?,
++    };
++    eprintln!("Connecting to {addr} through Home Assistant at {url}...");
++    let printer = Printer::open_ha(url.trim(), token.trim(), addr).await?;
++    eprintln!("Connected.");
++    Ok(printer)
++}
++
+ async fn connect(target: &str) -> Result<Printer, Box<dyn Error>> {
++    if let Some(addr) = target.strip_prefix("ha://") {
++        #[cfg(feature = "ha")]
++        return connect_ha(addr).await;
++        #[cfg(not(feature = "ha"))]
++        return Err(format!(
++            "cannot reach {addr} through Home Assistant: built without the `ha` feature"
++        )
++        .into());
++    }
+     if target.starts_with("/dev/hidraw") {
+         eprintln!("Opening USB HID {target}...");
+     } else if target.starts_with("ble:") {
+diff --git a/crates/supvan-discover/Cargo.toml b/crates/supvan-discover/Cargo.toml
+index 49497a9..3f32669 100644
+--- a/crates/supvan-discover/Cargo.toml
++++ b/crates/supvan-discover/Cargo.toml
+@@ -17,3 +17,5 @@ futures-util = { version = "0.3", optional = true }
+ [features]
+ default = []
+ ble = ["dep:bluer", "dep:futures-util", "supvan-proto/ble"]
++# Printers seen through Home Assistant's Bluetooth.
++ha = ["supvan-proto/ha"]
+diff --git a/crates/supvan-discover/src/ha.rs b/crates/supvan-discover/src/ha.rs
+new file mode 100644
+index 0000000..0ab52d3
+--- /dev/null
++++ b/crates/supvan-discover/src/ha.rs
+@@ -0,0 +1,40 @@
++//! Printers Home Assistant's Bluetooth can see (its own adapter or ESPHome
++//! Bluetooth proxies), through the Stickerbox integration.
++
++use crate::models;
++
++/// A printer seen through Home Assistant.
++#[derive(Debug, Clone)]
++pub struct HaCandidate {
++    /// BLE address, `AA:BB:CC:DD:EE:FF`.
++    pub address: String,
++    /// Advertised name: the printer's serial, as over Classic Bluetooth.
++    pub name: String,
++}
++
++/// Ask Home Assistant at `base` for the Supvan printers it sees. Errors are
++/// logged and give an empty list, like the other scans.
++pub async fn list_candidates(base: &str, token: &str) -> Vec<HaCandidate> {
++    let prefixes = models::bt_name_prefixes();
++    match supvan_proto::ha::list_printers(base, token, &[models::SUPVAN_OUI], &prefixes).await {
++        Ok(list) => list
++            .into_iter()
++            .filter(|p| models::is_matching_bt_device(&p.address, &p.name))
++            .inspect(|p| {
++                log::info!(
++                    "ha discover: found {} ({}) through Home Assistant",
++                    p.name,
++                    p.address
++                )
++            })
++            .map(|p| HaCandidate {
++                address: p.address,
++                name: p.name,
++            })
++            .collect(),
++        Err(e) => {
++            log::warn!("ha discover: {e}");
++            Vec::new()
++        }
++    }
++}
+diff --git a/crates/supvan-discover/src/lib.rs b/crates/supvan-discover/src/lib.rs
+index 93da3f9..6d6147a 100644
+--- a/crates/supvan-discover/src/lib.rs
++++ b/crates/supvan-discover/src/lib.rs
+@@ -9,6 +9,8 @@
+ 
+ pub mod ble;
+ pub mod bt;
++#[cfg(feature = "ha")]
++pub mod ha;
+ pub mod models;
+ pub mod usb;
+ 
+diff --git a/crates/supvan-discover/src/models.rs b/crates/supvan-discover/src/models.rs
+index e16387d..cb9b07a 100644
+--- a/crates/supvan-discover/src/models.rs
++++ b/crates/supvan-discover/src/models.rs
+@@ -292,10 +292,27 @@ pub fn is_matching_bt_name(name: &str) -> bool {
+     match_bt_prefix(&lower).is_some()
+ }
+ 
++/// Supvan's assigned MAC OUI.
++pub const SUPVAN_OUI: &str = "A4:93:40";
++
+ /// Supvan's assigned MAC OUI.
+ pub fn is_supvan_oui(addr: &str) -> bool {
+     addr.get(..8)
+-        .is_some_and(|oui| oui.eq_ignore_ascii_case("A4:93:40"))
++        .is_some_and(|oui| oui.eq_ignore_ascii_case(SUPVAN_OUI))
++}
++
++/// Every known advertised-name prefix, lowercase, plus the two brand names
++/// a printer's name may contain (for a coarse pre-filter; the exact rule is
++/// [`is_matching_bt_device`]).
++pub fn bt_name_prefixes() -> Vec<String> {
++    let mut out: Vec<String> = registry()
++        .bt_prefixes
++        .iter()
++        .map(|p| p.prefix.clone())
++        .collect();
++    out.extend(["supvan".to_string(), "katasymbol".to_string()]);
++    out.dedup();
++    out
+ }
+ 
+ /// True for the firmware *serial name* a printer broadcasts: a `T`/`G`/`D`
+diff --git a/crates/supvan-proto/Cargo.toml b/crates/supvan-proto/Cargo.toml
+index 3ac7724..4201d4f 100644
+--- a/crates/supvan-proto/Cargo.toml
++++ b/crates/supvan-proto/Cargo.toml
+@@ -19,10 +19,15 @@ bluer = { version = "0.17", optional = true, features = ["bluetoothd"] }
+ futures-util = { version = "0.3", optional = true }
+ # Sets BlueZ's PreferredBearer, which bluer has no call for.
+ dbus = { version = "0.9", optional = true }
++# Home Assistant's websocket API (`ha` feature). Plain ws:// only, no TLS.
++tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"], optional = true }
++serde_json = "1"
+ 
+ [dev-dependencies]
+-tokio = { workspace = true, features = ["macros", "rt"] }
++tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
+ 
+ [features]
+ default = []
+ ble = ["dep:bluer", "dep:futures-util", "dep:dbus"]
++# Reach printers through Home Assistant's Bluetooth (websocket client, no TLS).
++ha = ["dep:tokio-tungstenite", "dep:futures-util", "tokio/net"]
+diff --git a/crates/supvan-proto/src/ble.rs b/crates/supvan-proto/src/ble.rs
+index 62d1764..ebf52d0 100644
+--- a/crates/supvan-proto/src/ble.rs
++++ b/crates/supvan-proto/src/ble.rs
+@@ -58,8 +58,8 @@ pub fn chars_for_service(service: Uuid) -> Option<(Uuid, Uuid)> {
+ 
+ /// A response notification answers a command when it echoes the command byte at
+ /// offset 7 of the SPP frame (the same offset the request carries it).
+-#[cfg_attr(not(feature = "ble"), allow(dead_code))]
+-fn response_matches(resp: &[u8], cmd: u8) -> bool {
++#[cfg_attr(not(any(feature = "ble", feature = "ha")), allow(dead_code))]
++pub(crate) fn response_matches(resp: &[u8], cmd: u8) -> bool {
+     resp.get(crate::cmd::CMD_OFFSET) == Some(&cmd)
+ }
+ 
+diff --git a/crates/supvan-proto/src/error.rs b/crates/supvan-proto/src/error.rs
+index b188979..6cfd9cc 100644
+--- a/crates/supvan-proto/src/error.rs
++++ b/crates/supvan-proto/src/error.rs
+@@ -29,6 +29,11 @@ pub enum Error {
+     /// GATT service, connect retries exhausted).
+     #[error("BLE: {0}")]
+     BleSetup(String),
++
++    /// Talking to Home Assistant failed (address, token, integration, or
++    /// the printer link it holds).
++    #[error("Home Assistant: {0}")]
++    Ha(String),
+ }
+ 
+ pub type Result<T> = std::result::Result<T, Error>;
+diff --git a/crates/supvan-proto/src/ha.rs b/crates/supvan-proto/src/ha.rs
+new file mode 100644
+index 0000000..eeeb61d
+--- /dev/null
++++ b/crates/supvan-proto/src/ha.rs
+@@ -0,0 +1,976 @@
++//! Reach a printer through Home Assistant's Bluetooth.
++//!
++//! Home Assistant can talk BLE through its own adapter or through ESPHome
++//! Bluetooth proxies anywhere in the house. The Stickerbox integration for
++//! Home Assistant adds a few commands to Home Assistant's websocket API that
++//! open a GATT link to a printer and pass bytes through it; this module is
++//! the client side. Over that link the printer speaks exactly what it speaks
++//! over a local BLE link, so [`HaPipe`] is one more [`SppPipe`].
++//!
++//! The protocol (all messages JSON over `ws://HOST:8123/api/websocket`, after
++//! Home Assistant's usual `auth` handshake with an access token):
++//!
++//! - `{"id":N,"type":"stickerbox/printers","ouis":[..],"prefixes":[..]}` →
++//!   result `{"printers":[{"address","name","rssi","source"}]}`: connectable
++//!   BLE devices Home Assistant sees whose address starts with one of `ouis`
++//!   or whose lowercased name starts with one of `prefixes`.
++//! - `{"id":N,"type":"stickerbox/connect","address":A,"services":[{"service",
++//!   "notify","write"}]}` → a subscription. The result (`{"service","mtu"}`)
++//!   comes once the link is up and notifications are on (first service the
++//!   printer has wins); then events `{"notify":"<hex>"}` for each
++//!   notification and a final `{"disconnected":true}` if the link drops.
++//!   Ending the subscription (`unsubscribe_events`) or closing the websocket
++//!   disconnects the printer, which frees the proxy's connection slot.
++//! - `{"id":M,"type":"stickerbox/write","link":N,"data":"<hex>"}` → result
++//!   once every piece is written. The integration splits `data` into pieces
++//!   that fit the link (at most 128 bytes, 10 ms apart, write with response,
++//!   as the vendor app does) and runs one link's writes strictly in order.
++//!
++//! Everything from Home Assistant is checked before use: unknown messages are
++//! ignored, notifications longer than [`MAX_NOTIFY`] or not valid hex are
++//! dropped, and every request has a timeout.
++
++#![cfg_attr(not(feature = "ha"), allow(dead_code, unused_imports))]
++
++use crate::error::{Error, Result};
++use serde_json::{Value, json};
++use std::collections::{HashMap, VecDeque};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++use tokio::sync::{mpsc, oneshot};
++
++#[cfg(feature = "ha")]
++pub(crate) use imp::HaPipe;
++#[cfg(feature = "ha")]
++pub use imp::{HaClient, HaPrinter, list_printers};
++
++/// Longest notification accepted from Home Assistant, in bytes. Printer
++/// responses are a few dozen bytes; anything near this is not one.
++pub const MAX_NOTIFY: usize = 1024;
++
++/// Longest piece of data sent in one write request, in bytes (two command
++/// frames or one data frame fit easily).
++pub const MAX_WRITE: usize = 1024;
++
++/// The GATT services a Supvan printer may have, as (service, notify, write),
++/// in the order the vendor app looks for them (`BLEUtils.getService`).
++pub fn known_services() -> Vec<(String, String, String)> {
++    const SIG: &str = "-0000-1000-8000-00805f9b34fb";
++    let sig = |s: &str| format!("0000{s}{SIG}");
++    vec![
++        (sig("fee7"), sig("fec1"), sig("fec1")),
++        (
++            "0000e0ff-3c17-d293-8e48-14fe2e4da212".to_string(),
++            sig("ffe1"),
++            sig("ffe9"),
++        ),
++        (sig("ff00"), sig("ff01"), sig("ff02")),
++    ]
++}
++
++/// Turn the Home Assistant address a user gives into its websocket API URL:
++/// `http://homeassistant.local:8123` → `ws://homeassistant.local:8123/api/websocket`.
++/// Inside a Home Assistant app, `http://supervisor/core` →
++/// `ws://supervisor/core/websocket`. A URL that already ends in
++/// `/websocket` is kept as it is.
++///
++/// Only plain `http`/`ws` for now: the link is meant for the local network
++/// (or the app's internal network). `https` is refused with a clear message
++/// rather than failing obscurely.
++pub fn websocket_url(base: &str) -> Result<String> {
++    let base = base.trim().trim_end_matches('/');
++    let bad = |why: &str| Error::InvalidParam(format!("Home Assistant address {base:?}: {why}"));
++    let rest = if let Some(r) = base.strip_prefix("http://") {
++        r
++    } else if let Some(r) = base.strip_prefix("ws://") {
++        r
++    } else if base.starts_with("https://") || base.starts_with("wss://") {
++        return Err(bad(
++            "https isn't supported yet; use Home Assistant's http:// address on the local network",
++        ));
++    } else {
++        return Err(bad("must start with http://"));
++    };
++    let host = rest.split('/').next().unwrap_or("");
++    if host.is_empty()
++        || rest
++            .chars()
++            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@'))
++    {
++        return Err(bad("not a valid address"));
++    }
++    let url = if rest.ends_with("/websocket") {
++        format!("ws://{rest}")
++    } else if host == "supervisor" {
++        format!("ws://{rest}/websocket")
++    } else {
++        format!("ws://{rest}/api/websocket")
++    };
++    Ok(url)
++}
++
++/// Lowercase hex.
++pub fn to_hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++/// Decode hex of at most `max` bytes; `None` for anything else.
++pub fn from_hex(s: &str, max: usize) -> Option<Vec<u8>> {
++    if !s.len().is_multiple_of(2) || s.len() / 2 > max || !s.bytes().all(|b| b.is_ascii_hexdigit())
++    {
++        return None;
++    }
++    (0..s.len())
++        .step_by(2)
++        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
++        .collect()
++}
++
++/// What one event on a link subscription means.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum LinkEvent {
++    Notify(Vec<u8>),
++    Disconnected,
++    /// Not something we understand: ignored.
++    Other,
++}
++
++pub(crate) fn link_event(ev: &Value) -> LinkEvent {
++    if ev.get("disconnected").and_then(Value::as_bool) == Some(true) {
++        return LinkEvent::Disconnected;
++    }
++    match ev
++        .get("notify")
++        .and_then(Value::as_str)
++        .and_then(|h| from_hex(h, MAX_NOTIFY))
++    {
++        Some(bytes) if !bytes.is_empty() => LinkEvent::Notify(bytes),
++        _ => LinkEvent::Other,
++    }
++}
++
++/// Pending requests and live subscriptions of one websocket connection.
++#[derive(Default)]
++struct Routes {
++    pending: HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>,
++    events: HashMap<u64, mpsc::UnboundedSender<Value>>,
++}
++
++/// Deliver one message from Home Assistant. Returns false once the
++/// connection is unusable (Home Assistant said the auth is gone).
++fn route(routes: &Mutex<Routes>, msg: &Value) -> bool {
++    let id = msg.get("id").and_then(Value::as_u64);
++    match msg.get("type").and_then(Value::as_str) {
++        Some("result") => {
++            let Some(id) = id else { return true };
++            let Some(tx) = routes.lock().unwrap().pending.remove(&id) else {
++                return true;
++            };
++            let outcome = if msg.get("success").and_then(Value::as_bool) == Some(true) {
++                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
++            } else {
++                let err = msg.get("error");
++                let text = |k: &str| err.and_then(|e| e.get(k)).and_then(Value::as_str);
++                Err(match (text("code"), text("message")) {
++                    (Some(c), Some(m)) => format!("{c}: {m}"),
++                    (Some(c), None) => c.to_string(),
++                    (None, Some(m)) => m.to_string(),
++                    (None, None) => "Home Assistant reported an error".to_string(),
++                })
++            };
++            let _ = tx.send(outcome);
++        }
++        Some("event") => {
++            if let (Some(id), Some(ev)) = (id, msg.get("event")) {
++                let routes = routes.lock().unwrap();
++                if let Some(tx) = routes.events.get(&id) {
++                    let _ = tx.send(ev.clone());
++                }
++            }
++        }
++        Some("auth_invalid") => return false,
++        _ => {}
++    }
++    true
++}
++
++#[cfg(feature = "ha")]
++mod imp {
++    use super::*;
++    use crate::cmd::{CMD_OFFSET, CmdFrame};
++    use crate::data::DataFrame;
++    use crate::spp_pipe::SppPipe;
++    use futures_util::{SinkExt, StreamExt};
++    use tokio_tungstenite::tungstenite::Message;
++    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
++
++    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
++    const CALL_TIMEOUT: Duration = Duration::from_secs(15);
++    /// Home Assistant itself retries a BLE connect a few times (through a
++    /// proxy each try can take ~10 s).
++    const LINK_TIMEOUT: Duration = Duration::from_secs(60);
++    /// Response wait after a command, like the local BLE link's ~4 s plus
++    /// the hop through Home Assistant and a proxy.
++    const RESPONSE_TIMEOUT: Duration = Duration::from_secs(6);
++    /// Data frames sent before waiting for the oldest one's write result.
++    const WRITES_IN_FLIGHT: usize = 4;
++    /// Largest message accepted from Home Assistant (the printer list).
++    const MAX_MESSAGE: usize = 1 << 20;
++
++    /// The next JSON message, skipping websocket control frames.
++    async fn next_json<S>(stream: &mut S) -> Result<Value>
++    where
++        S: futures_util::Stream<
++                Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
++            > + Unpin,
++    {
++        loop {
++            match stream.next().await {
++                Some(Ok(Message::Text(t))) => {
++                    return serde_json::from_str(t.as_str())
++                        .map_err(|_| ha_err("unexpected answer from Home Assistant"));
++                }
++                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
++                _ => return Err(ha_err("Home Assistant closed the connection")),
++            }
++        }
++    }
++
++    fn ha_err(what: impl std::fmt::Display) -> Error {
++        Error::Ha(what.to_string())
++    }
++
++    type WriteResult = oneshot::Receiver<std::result::Result<Value, String>>;
++
++    /// One authenticated websocket connection to Home Assistant.
++    pub struct HaClient {
++        out: mpsc::UnboundedSender<Message>,
++        routes: Arc<Mutex<Routes>>,
++        next_id: AtomicU64,
++        open: Arc<AtomicBool>,
++        tasks: [tokio::task::JoinHandle<()>; 2],
++    }
++
++    impl Drop for HaClient {
++        fn drop(&mut self) {
++            // Close politely so Home Assistant ends our subscriptions (and
++            // with them the printer link) at once, then stop the tasks.
++            let _ = self.out.send(Message::Close(None));
++            self.tasks[0].abort();
++            let writer = self.tasks[1].abort_handle();
++            if let Ok(rt) = tokio::runtime::Handle::try_current() {
++                rt.spawn(async move {
++                    tokio::time::sleep(Duration::from_millis(500)).await;
++                    writer.abort();
++                });
++            } else {
++                writer.abort();
++            }
++        }
++    }
++
++    impl HaClient {
++        /// Connect to `base` (see [`websocket_url`]) and log in with `token`.
++        pub async fn connect(base: &str, token: &str) -> Result<Self> {
++            let url = websocket_url(base)?;
++            if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
++                return Err(Error::InvalidParam(
++                    "Home Assistant access token is empty or malformed".into(),
++                ));
++            }
++            let config = WebSocketConfig::default()
++                .max_message_size(Some(MAX_MESSAGE))
++                .max_frame_size(Some(MAX_MESSAGE));
++            let (ws, _) = tokio::time::timeout(
++                CONNECT_TIMEOUT,
++                tokio_tungstenite::connect_async_with_config(url.as_str(), Some(config), false),
++            )
++            .await
++            .map_err(|_| Error::Timeout("Home Assistant to answer"))?
++            .map_err(|e| ha_err(format!("cannot reach Home Assistant at {url}: {e}")))?;
++            let (mut sink, mut stream) = ws.split();
++
++            // auth_required → auth → auth_ok
++            let handshake = async {
++                let hello = next_json(&mut stream).await?;
++                if hello.get("type").and_then(Value::as_str) != Some("auth_required") {
++                    return Err(ha_err("that address doesn't answer like Home Assistant"));
++                }
++                let auth = json!({"type": "auth", "access_token": token}).to_string();
++                sink.send(Message::Text(auth.into()))
++                    .await
++                    .map_err(|e| ha_err(format!("sending the login failed: {e}")))?;
++                let answer = next_json(&mut stream).await?;
++                match answer.get("type").and_then(Value::as_str) {
++                    Some("auth_ok") => Ok(()),
++                    Some("auth_invalid") => Err(ha_err(
++                        "Home Assistant refused the access token (made in your Home Assistant profile, Security tab)",
++                    )),
++                    _ => Err(ha_err("unexpected answer from Home Assistant to the login")),
++                }
++            };
++            tokio::time::timeout(CONNECT_TIMEOUT, handshake)
++                .await
++                .map_err(|_| Error::Timeout("Home Assistant to accept the login"))??;
++
++            let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
++            let routes = Arc::new(Mutex::new(Routes::default()));
++            let open = Arc::new(AtomicBool::new(true));
++
++            let writer = tokio::spawn(async move {
++                while let Some(msg) = out_rx.recv().await {
++                    let closing = matches!(msg, Message::Close(_));
++                    if sink.send(msg).await.is_err() || closing {
++                        break;
++                    }
++                }
++                let _ = sink.close().await;
++            });
++
++            let reader = {
++                let (routes, open, out) = (routes.clone(), open.clone(), out.clone());
++                tokio::spawn(async move {
++                    while let Some(msg) = stream.next().await {
++                        match msg {
++                            Ok(Message::Text(t)) => {
++                                let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
++                                    log::debug!("ha: ignoring a message that isn't JSON");
++                                    continue;
++                                };
++                                if !route(&routes, &v) {
++                                    log::warn!("ha: Home Assistant ended the login");
++                                    break;
++                                }
++                            }
++                            Ok(Message::Ping(p)) => {
++                                let _ = out.send(Message::Pong(p));
++                            }
++                            Ok(Message::Close(_)) | Err(_) => break,
++                            Ok(_) => {}
++                        }
++                    }
++                    open.store(false, Ordering::Relaxed);
++                    // Dropping the senders wakes every waiter with "closed".
++                    let mut r = routes.lock().unwrap();
++                    r.pending.clear();
++                    r.events.clear();
++                })
++            };
++
++            Ok(Self {
++                out,
++                routes,
++                next_id: AtomicU64::new(1),
++                open,
++                tasks: [reader, writer],
++            })
++        }
++
++        pub fn is_open(&self) -> bool {
++            self.open.load(Ordering::Relaxed)
++        }
++
++        /// Send a request; the receiver gets its result.
++        fn send(
++            &self,
++            mut cmd: Value,
++            events: Option<mpsc::UnboundedSender<Value>>,
++        ) -> Result<(u64, WriteResult)> {
++            if !self.is_open() {
++                return Err(ha_err("the connection to Home Assistant is closed"));
++            }
++            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
++            cmd["id"] = json!(id);
++            let (tx, rx) = oneshot::channel();
++            {
++                let mut r = self.routes.lock().unwrap();
++                r.pending.insert(id, tx);
++                if let Some(ev) = events {
++                    r.events.insert(id, ev);
++                }
++            }
++            if self
++                .out
++                .send(Message::Text(cmd.to_string().into()))
++                .is_err()
++            {
++                let mut r = self.routes.lock().unwrap();
++                r.pending.remove(&id);
++                r.events.remove(&id);
++                return Err(ha_err("the connection to Home Assistant is closed"));
++            }
++            Ok((id, rx))
++        }
++
++        async fn wait(
++            &self,
++            id: u64,
++            rx: WriteResult,
++            timeout: Duration,
++            what: &'static str,
++        ) -> Result<Value> {
++            match tokio::time::timeout(timeout, rx).await {
++                Ok(Ok(Ok(v))) => Ok(v),
++                Ok(Ok(Err(e))) => Err(ha_err(e)),
++                Ok(Err(_)) => Err(ha_err("the connection to Home Assistant closed")),
++                Err(_) => {
++                    let mut r = self.routes.lock().unwrap();
++                    r.pending.remove(&id);
++                    r.events.remove(&id);
++                    Err(Error::Timeout(what))
++                }
++            }
++        }
++
++        /// Send a request and wait for its result.
++        pub async fn call(
++            &self,
++            cmd: Value,
++            timeout: Duration,
++            what: &'static str,
++        ) -> Result<Value> {
++            let (id, rx) = self.send(cmd, None)?;
++            self.wait(id, rx, timeout, what).await
++        }
++    }
++
++    /// A printer Home Assistant can see.
++    #[derive(Debug, Clone, PartialEq, Eq)]
++    pub struct HaPrinter {
++        pub address: String,
++        pub name: String,
++    }
++
++    /// The BLE devices Home Assistant sees that may be Supvan printers:
++    /// address starting with one of `ouis` or lowercased name starting with
++    /// one of `prefixes`. The caller applies its exact rules on top.
++    pub async fn list_printers(
++        base: &str,
++        token: &str,
++        ouis: &[&str],
++        prefixes: &[String],
++    ) -> Result<Vec<HaPrinter>> {
++        let client = HaClient::connect(base, token).await?;
++        let res = client
++            .call(
++                json!({"type": "stickerbox/printers", "ouis": ouis, "prefixes": prefixes}),
++                CALL_TIMEOUT,
++                "Home Assistant's printer list",
++            )
++            .await
++            .map_err(|e| match e {
++                Error::Ha(m) if m.starts_with("unknown_command") => ha_err(
++                    "Home Assistant doesn't know the Stickerbox commands: is the Stickerbox integration installed and set up?",
++                ),
++                e => e,
++            })?;
++        let list = res
++            .get("printers")
++            .and_then(Value::as_array)
++            .map(|a| a.as_slice())
++            .unwrap_or_default();
++        Ok(list
++            .iter()
++            .take(256)
++            .filter_map(|p| {
++                let address = p.get("address")?.as_str()?;
++                let name = p.get("name")?.as_str()?;
++                let valid_addr = address.len() == 17
++                    && address
++                        .split(':')
++                        .all(|o| o.len() == 2 && o.chars().all(|c| c.is_ascii_hexdigit()));
++                let valid_name =
++                    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| !c.is_control());
++                (valid_addr && valid_name).then(|| HaPrinter {
++                    address: address.to_ascii_uppercase(),
++                    name: name.to_string(),
++                })
++            })
++            .collect())
++    }
++
++    /// A printer link through Home Assistant. Dropping it disconnects.
++    pub(crate) struct HaPipe {
++        client: HaClient,
++        link: u64,
++        events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
++        in_flight: tokio::sync::Mutex<VecDeque<(u64, WriteResult)>>,
++        lost: AtomicBool,
++    }
++
++    impl HaPipe {
++        pub(crate) async fn connect(base: &str, token: &str, address: &str) -> Result<Self> {
++            let client = HaClient::connect(base, token).await?;
++            let services: Vec<Value> = known_services()
++                .into_iter()
++                .map(|(s, n, w)| json!({"service": s, "notify": n, "write": w}))
++                .collect();
++            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
++            let (link, rx) = client.send(
++                json!({"type": "stickerbox/connect", "address": address, "services": services}),
++                Some(ev_tx),
++            )?;
++            let up = client
++                .wait(
++                    link,
++                    rx,
++                    LINK_TIMEOUT,
++                    "Home Assistant to connect the printer",
++                )
++                .await?;
++            log::info!(
++                "ha: linked to {address} through Home Assistant (service {}, mtu {})",
++                up.get("service").and_then(Value::as_str).unwrap_or("?"),
++                up.get("mtu").and_then(Value::as_u64).unwrap_or(0),
++            );
++            Ok(Self {
++                client,
++                link,
++                events: tokio::sync::Mutex::new(ev_rx),
++                in_flight: tokio::sync::Mutex::new(VecDeque::new()),
++                lost: AtomicBool::new(false),
++            })
++        }
++
++        fn check_link(&self) -> Result<()> {
++            if self.lost.load(Ordering::Relaxed) || !self.client.is_open() {
++                return Err(Error::Io(std::io::Error::new(
++                    std::io::ErrorKind::NotConnected,
++                    "the printer link through Home Assistant is gone",
++                )));
++            }
++            Ok(())
++        }
++
++        fn write_request(&self, data: &[u8]) -> Result<(u64, WriteResult)> {
++            self.check_link()?;
++            self.client.send(
++                json!({"type": "stickerbox/write", "link": self.link, "data": to_hex(data)}),
++                None,
++            )
++        }
++
++        /// Wait for every write still in flight; the first error wins.
++        async fn settle(&self, keep: usize) -> Result<()> {
++            let mut q = self.in_flight.lock().await;
++            while q.len() > keep {
++                let (id, rx) = q.pop_front().expect("len checked");
++                if let Err(e) = self
++                    .client
++                    .wait(id, rx, CALL_TIMEOUT, "a write through Home Assistant")
++                    .await
++                {
++                    q.clear();
++                    self.lost.store(true, Ordering::Relaxed);
++                    return Err(Error::Io(std::io::Error::other(e.to_string())));
++                }
++            }
++            Ok(())
++        }
++
++        /// Wait for a notification echoing `cmd`, discarding others.
++        async fn await_response(&self, cmd: u8) -> Option<Vec<u8>> {
++            let mut events = self.events.lock().await;
++            let matching = async {
++                while let Some(ev) = events.recv().await {
++                    match link_event(&ev) {
++                        LinkEvent::Notify(b) if crate::ble::response_matches(&b, cmd) => {
++                            return Some(b);
++                        }
++                        LinkEvent::Disconnected => {
++                            log::warn!("ha: the printer disconnected");
++                            self.lost.store(true, Ordering::Relaxed);
++                            return None;
++                        }
++                        _ => {}
++                    }
++                }
++                self.lost.store(true, Ordering::Relaxed);
++                None
++            };
++            tokio::time::timeout(RESPONSE_TIMEOUT, matching)
++                .await
++                .unwrap_or(None)
++        }
++    }
++
++    #[async_trait::async_trait]
++    impl SppPipe for HaPipe {
++        async fn send_cmd_frame(&self, frame: &CmdFrame) -> Result<Option<Vec<u8>>> {
++            self.settle(0).await?;
++            let (id, rx) = self.write_request(frame)?;
++            self.client
++                .wait(id, rx, CALL_TIMEOUT, "a write through Home Assistant")
++                .await
++                .map_err(|e| {
++                    self.lost.store(true, Ordering::Relaxed);
++                    Error::Io(std::io::Error::other(e.to_string()))
++                })?;
++            Ok(self.await_response(frame[CMD_OFFSET]).await)
++        }
++
++        /// Data frames are pipelined: up to [`WRITES_IN_FLIGHT`] go out
++        /// before the oldest result is awaited (Home Assistant keeps one
++        /// link's writes in order). The next command waits for all of them.
++        async fn send_data_frame(
++            &self,
++            frame: &DataFrame,
++            _read_response: bool,
++        ) -> Result<Option<Vec<u8>>> {
++            let req = self.write_request(frame)?;
++            self.in_flight.lock().await.push_back(req);
++            self.settle(WRITES_IN_FLIGHT - 1).await?;
++            Ok(None)
++        }
++
++        fn acks_data_frames(&self) -> bool {
++            false
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn websocket_urls() {
++        let ok = |a: &str| websocket_url(a).unwrap();
++        assert_eq!(
++            ok("http://homeassistant.local:8123"),
++            "ws://homeassistant.local:8123/api/websocket"
++        );
++        assert_eq!(
++            ok(" http://192.168.1.5:8123/ "),
++            "ws://192.168.1.5:8123/api/websocket"
++        );
++        assert_eq!(
++            ok("http://supervisor/core"),
++            "ws://supervisor/core/websocket"
++        );
++        assert_eq!(
++            ok("ws://ha:8123/api/websocket"),
++            "ws://ha:8123/api/websocket"
++        );
++        for bad in [
++            "",
++            "homeassistant.local:8123",
++            "https://ha.example.com",
++            "wss://ha.example.com",
++            "http://",
++            "http:///x",
++            "http://user@ha:8123",
++            "http://ha:8123/?x=1",
++            "http://ha 8123",
++            "ftp://ha",
++        ] {
++            assert!(websocket_url(bad).is_err(), "{bad:?} should be refused");
++        }
++    }
++
++    #[test]
++    fn hex_round_trip_and_limits() {
++        assert_eq!(to_hex(&[0x7e, 0x5a, 0x00, 0xff]), "7e5a00ff");
++        assert_eq!(from_hex("7E5a00ff", 4), Some(vec![0x7e, 0x5a, 0x00, 0xff]));
++        assert_eq!(from_hex("", 4), Some(vec![]));
++        assert_eq!(from_hex("abc", 4), None, "odd length");
++        assert_eq!(from_hex("zz", 4), None);
++        assert_eq!(from_hex("0011223344", 4), None, "too long");
++        assert_eq!(from_hex("+1", 4), None, "from_str_radix would take a sign");
++        assert_eq!(from_hex("é1", 4), None);
++    }
++
++    #[test]
++    fn link_events() {
++        assert_eq!(
++            link_event(&json!({"notify": "7e5a"})),
++            LinkEvent::Notify(vec![0x7e, 0x5a])
++        );
++        assert_eq!(
++            link_event(&json!({"disconnected": true})),
++            LinkEvent::Disconnected
++        );
++        for other in [
++            json!({}),
++            json!({"notify": ""}),
++            json!({"notify": "xyz"}),
++            json!({"notify": 5}),
++            json!({"notify": "00".repeat(MAX_NOTIFY + 1)}),
++            json!({"disconnected": false}),
++            json!("notify"),
++        ] {
++            assert_eq!(link_event(&other), LinkEvent::Other, "{other}");
++        }
++    }
++
++    #[test]
++    fn routing_results_events_and_junk() {
++        let routes = Mutex::new(Routes::default());
++        let (tx, mut rx) = oneshot::channel();
++        let (etx, mut erx) = mpsc::unbounded_channel();
++        routes.lock().unwrap().pending.insert(3, tx);
++        routes.lock().unwrap().events.insert(3, etx);
++        // Junk and messages for nobody change nothing.
++        for junk in [
++            json!(null),
++            json!([1, 2]),
++            json!({"type": "result"}),
++            json!({"type": "result", "id": 99, "success": true}),
++            json!({"type": "result", "id": "3", "success": true}),
++            json!({"type": "event", "id": 99, "event": {}}),
++            json!({"type": "pong", "id": 3}),
++        ] {
++            assert!(route(&routes, &junk));
++        }
++        assert!(rx.try_recv().is_err());
++        assert!(route(
++            &routes,
++            &json!({"type": "event", "id": 3, "event": {"notify": "aa"}})
++        ));
++        assert_eq!(erx.try_recv().unwrap(), json!({"notify": "aa"}));
++        assert!(route(
++            &routes,
++            &json!({"type": "result", "id": 3, "success": false,
++                    "error": {"code": "connect_failed", "message": "out of reach"}})
++        ));
++        assert_eq!(
++            rx.try_recv().unwrap(),
++            Err("connect_failed: out of reach".into())
++        );
++        assert!(!route(&routes, &json!({"type": "auth_invalid"})));
++    }
++
++    #[test]
++    fn services_match_the_ble_table() {
++        for (s, n, w) in known_services() {
++            let parse = |u: &str| uuid::Uuid::parse_str(u).unwrap();
++            assert_eq!(
++                crate::ble::chars_for_service(parse(&s)),
++                Some((parse(&n), parse(&w)))
++            );
++        }
++    }
++}
++
++/// The client against a fake Home Assistant on a local port: login, the
++/// printer list, a link, commands and their replies, a dropped link, junk.
++#[cfg(all(test, feature = "ha"))]
++mod fake_ha {
++    use super::*;
++    use crate::printer::Printer;
++    use futures_util::{SinkExt, StreamExt};
++    use tokio::net::TcpListener;
++    use tokio_tungstenite::tungstenite::Message;
++
++    #[derive(Clone, Copy, PartialEq)]
++    enum Mode {
++        /// Answers every command like a printer.
++        Printer,
++        /// Drops the link after the first write.
++        DropAfterWrite,
++        /// Knows no Stickerbox commands (integration not installed).
++        NoIntegration,
++    }
++
++    /// A fake printer's answer to a 16-byte command frame: magic, the
++    /// command echoed at offset 7, idle status registers, a count of 7.
++    fn printer_reply(frame: &[u8]) -> Option<Vec<u8>> {
++        if frame.len() != 16 || frame[0] != 0x7e || frame[1] != 0x5a {
++            return None;
++        }
++        let mut r = vec![0u8; 20];
++        r[0] = 0x7e;
++        r[1] = 0x5a;
++        r[7] = frame[7];
++        r[18] = 7;
++        Some(r)
++    }
++
++    /// Serve one websocket client; returns the messages it sent.
++    async fn serve(listener: TcpListener, mode: Mode) -> Vec<Value> {
++        let (tcp, _) = listener.accept().await.unwrap();
++        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++        let (mut tx, mut rx) = ws.split();
++        let mut seen = Vec::new();
++        let send = |v: Value| Message::Text(v.to_string().into());
++        tx.send(send(
++            json!({"type": "auth_required", "ha_version": "2026.12.0"}),
++        ))
++        .await
++        .unwrap();
++        while let Some(Ok(msg)) = rx.next().await {
++            let Message::Text(t) = msg else { continue };
++            let v: Value = serde_json::from_str(t.as_str()).unwrap();
++            seen.push(v.clone());
++            let id = v["id"].clone();
++            match v["type"].as_str().unwrap_or("") {
++                "auth" => {
++                    let ok = v["access_token"] == "good";
++                    tx.send(send(
++                        json!({"type": if ok {"auth_ok"} else {"auth_invalid"}}),
++                    ))
++                    .await
++                    .unwrap();
++                    if !ok {
++                        break;
++                    }
++                }
++                _ if mode == Mode::NoIntegration => {
++                    tx.send(send(json!({"id": id, "type": "result", "success": false,
++                        "error": {"code": "unknown_command", "message": "Unknown command."}})))
++                        .await
++                        .unwrap();
++                }
++                "stickerbox/printers" => {
++                    tx.send(send(json!({"id": id, "type": "result", "success": true, "result": {"printers": [
++                        {"address": "a4:93:40:8b:97:e1", "name": "T0178B2603097351", "rssi": -60, "source": "F0:24:F9:4E:22:AA"},
++                        {"address": "not-an-address", "name": "T0178B1"},
++                        {"address": "A4:93:40:00:00:02", "name": "bad\u{7}name"},
++                        {"address": "A4:93:40:00:00:03"},
++                        "junk"
++                    ]}}))).await.unwrap();
++                }
++                "stickerbox/connect" => {
++                    // Junk first: an event for nobody, non-JSON, a binary frame.
++                    tx.send(send(
++                        json!({"id": 999, "type": "event", "event": {"notify": "00"}}),
++                    ))
++                    .await
++                    .unwrap();
++                    tx.send(Message::Text("not json".into())).await.unwrap();
++                    tx.send(Message::Binary(vec![1, 2, 3].into()))
++                        .await
++                        .unwrap();
++                    tx.send(send(json!({"id": id, "type": "result", "success": true,
++                        "result": {"service": "0000e0ff-3c17-d293-8e48-14fe2e4da212", "mtu": 247}}))).await.unwrap();
++                }
++                "stickerbox/write" => {
++                    let link = v["link"].clone();
++                    let data = from_hex(v["data"].as_str().unwrap(), MAX_WRITE).unwrap();
++                    tx.send(send(
++                        json!({"id": id, "type": "result", "success": true, "result": null}),
++                    ))
++                    .await
++                    .unwrap();
++                    if mode == Mode::DropAfterWrite {
++                        tx.send(send(
++                            json!({"id": link, "type": "event", "event": {"disconnected": true}}),
++                        ))
++                        .await
++                        .unwrap();
++                        continue;
++                    }
++                    if let Some(reply) = printer_reply(&data) {
++                        // A stale notification for another command first.
++                        let mut stale = reply.clone();
++                        stale[7] ^= 0xff;
++                        for r in [stale, reply] {
++                            tx.send(send(json!({"id": link, "type": "event", "event": {"notify": to_hex(&r)}}))).await.unwrap();
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        seen
++    }
++
++    async fn start(mode: Mode) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base = format!("http://{}", listener.local_addr().unwrap());
++        (base, tokio::spawn(serve(listener, mode)))
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn lists_only_valid_printers() {
++        let (base, server) = start(Mode::Printer).await;
++        let list = list_printers(&base, "good", &["A4:93:40"], &["t0178b".to_string()])
++            .await
++            .unwrap();
++        assert_eq!(
++            list,
++            vec![HaPrinter {
++                address: "A4:93:40:8B:97:E1".into(),
++                name: "T0178B2603097351".into()
++            }]
++        );
++        let seen = server.await.unwrap();
++        assert_eq!(seen[1]["type"], "stickerbox/printers");
++        assert_eq!(seen[1]["ouis"], json!(["A4:93:40"]));
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn talks_to_the_printer_through_the_link() {
++        let (base, server) = start(Mode::Printer).await;
++        let printer = Printer::open_ha(&base, "good", "A4:93:40:8B:97:E1")
++            .await
++            .unwrap();
++        assert!(printer.check_device().await.unwrap());
++        let status = printer.query_status().await.unwrap().unwrap();
++        assert_eq!(status.print_count, 7);
++        drop(printer);
++        let seen = server.await.unwrap();
++        let connect = seen
++            .iter()
++            .find(|m| m["type"] == "stickerbox/connect")
++            .unwrap();
++        assert_eq!(connect["address"], "A4:93:40:8B:97:E1");
++        assert_eq!(connect["services"].as_array().unwrap().len(), 3);
++        let writes: Vec<_> = seen
++            .iter()
++            .filter(|m| m["type"] == "stickerbox/write")
++            .collect();
++        assert_eq!(writes.len(), 2);
++        assert!(writes.iter().all(|w| w["link"] == connect["id"]));
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_dropped_link_fails_fast_and_stays_failed() {
++        let (base, server) = start(Mode::DropAfterWrite).await;
++        let printer = Printer::open_ha(&base, "good", "A4:93:40:8B:97:E1")
++            .await
++            .unwrap();
++        let started = std::time::Instant::now();
++        assert!(!printer.check_device().await.unwrap_or(false));
++        assert!(
++            started.elapsed() < Duration::from_secs(3),
++            "no waiting out the timeout"
++        );
++        assert!(
++            printer.check_device().await.is_err(),
++            "later commands fail at once"
++        );
++        drop(printer);
++        server.abort();
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn clear_errors_for_token_and_missing_integration() {
++        let (base, _server) = start(Mode::Printer).await;
++        let err = list_printers(&base, "wrong", &[], &[])
++            .await
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("refused the access token"), "{err}");
++
++        let (base, _server) = start(Mode::NoIntegration).await;
++        let err = list_printers(&base, "good", &[], &[])
++            .await
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("Stickerbox integration"), "{err}");
++
++        let err = list_printers("http://127.0.0.1:1", "good", &[], &[])
++            .await
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("cannot reach Home Assistant"), "{err}");
++
++        let err = list_printers("https://ha.example", "good", &[], &[])
++            .await
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("https isn't supported"), "{err}");
++    }
++}
+diff --git a/crates/supvan-proto/src/lib.rs b/crates/supvan-proto/src/lib.rs
+index c5bbc68..8da74d8 100644
+--- a/crates/supvan-proto/src/lib.rs
++++ b/crates/supvan-proto/src/lib.rs
+@@ -19,6 +19,7 @@ pub mod compress;
+ pub mod data;
+ pub mod dither;
+ pub mod error;
++pub mod ha;
+ mod hidraw;
+ pub mod page;
+ pub mod printer;
+diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
+index 24c6ac6..034e27b 100644
+--- a/crates/supvan-proto/src/printer.rs
++++ b/crates/supvan-proto/src/printer.rs
+@@ -118,6 +118,15 @@ impl Printer {
+         Ok(Self::new(Box::new(crate::spp_pipe::SppCodec::new(pipe))))
+     }
+ 
++    /// Open a printer through Home Assistant's Bluetooth (its own adapter or
++    /// an ESPHome Bluetooth proxy), at Home Assistant `base` with an access
++    /// `token`. Requires the `ha` feature and the Stickerbox integration.
++    #[cfg(feature = "ha")]
++    pub async fn open_ha(base: &str, token: &str, addr: &str) -> Result<Self> {
++        let pipe = crate::ha::HaPipe::connect(base, token, addr).await?;
++        Ok(Self::new(Box::new(crate::spp_pipe::SppCodec::new(pipe))))
++    }
++
+     /// Open a printer from a target string:
+     /// - `/dev/hidrawN` — USB HID
+     /// - `ble://AA:BB:CC:DD:EE:FF` — BLE GATT (needs the `ble` feature)
+-- 
+2.43.0
+
