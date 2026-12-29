@@ -72,6 +72,10 @@ SUPVAN_ROTATE=0
 # proxy's connection slot is free in between (0 = stay connected).
 #SUPVAN_HA_IDLE=60
 
+# Seconds a new link through Home Assistant is left alone before it is used
+# (0 = off): printer and proxy renegotiate the connection right after it opens.
+#SUPVAN_HA_SETTLE=5
+
 # supvan-cups' own page (port 8631) has a form that writes a label size onto
 # blank RFID tags. Off; 1 = on (posts accepted only from that page itself).
 #SUPVAN_MEDIA_FORM=0

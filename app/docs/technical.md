@@ -29,7 +29,7 @@ IPP name (see [Useful commands](#useful-commands)).
                                     label printer   (RFID tag on the roll → label size)
 ```
 
-- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-four local
+- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-five local
   patches) is the printer driver: protocol, roll detection, holding jobs while
   the printer is off, and an IPP Everywhere printer any OS can use.
 - **Stickerbox** never talks to the printer. It renders labels at the
@@ -199,6 +199,7 @@ Behaviour:
 | `SUPVAN_TRANSPORT` | `auto` | *(patches 23, 24, experimental)* `auto`: USB, then Classic Bluetooth, then BLE, then Home Assistant. `ble`: BLE only - the T50 series answers BLE on its Classic address (service `e0ff`, which it doesn't advertise). A printer paired over Classic Bluetooth also needs `Experimental = true` under `[General]` in `/etc/bluetooth/main.conf`: supvan-cups then sets BlueZ's `PreferredBearer` to `le` itself. `ha`: through Home Assistant's Bluetooth only, see [Printing through Home Assistant's Bluetooth](#printing-through-home-assistants-bluetooth-experimental). |
 | `SUPVAN_HA_URL` | unset | *(patch 24)* Home Assistant's address, e.g. `http://homeassistant.local:8123` (plain `http` only). With an access token in `/etc/credstore/supvan-printer-app.ha-token`, printers Home Assistant's Bluetooth sees can be used. |
 | `SUPVAN_HA_IDLE` | `60` | *(patch 24)* Seconds a link through Home Assistant is kept after its last use. `0` = stay connected (status checked every 30 s, but a proxy slot is taken all the time). |
+| `SUPVAN_HA_SETTLE` | `5` | *(patch 24)* Seconds a new link through Home Assistant is left alone before it is used (`0` = off). Right after connecting, printer and proxy renegotiate the connection; prints sent in that moment have stalled. Costs this long on the first print after the link was released. |
 | `SUPVAN_HOST` | `0.0.0.0` | Listen address of port 8631. `127.0.0.1` = this machine only, not announced (patch 14); `install.sh --printing` sets it. |
 | `SUPVAN_MOCK` | unset | `1` = simulated printer, for testing: `SUPVAN_MOCK_FAIL`, `SUPVAN_MOCK_FAIL_AFTER` simulate failures, `SUPVAN_MOCK_DELAY_MS` makes a run take that long, `SUPVAN_MOCK_REMAINING` (230) and `SUPVAN_MOCK_BATTERY` (`low`/`usb`) set the simulated roll and battery; `SUPVAN_MOCK_PRINTERS=N` simulates N printers, `SUPVAN_MOCK_ROLLS=40x30,50x80,none` their rolls (`none` = untagged). |
 
@@ -233,6 +234,7 @@ Twenty-three commits on top of upstream `908430b`, in `patches/` (apply in order
 | 22 | `0022-Update-serde_json-and-tokio-…` | serde_json and tokio had security advisories (RUSTSEC-2026-0649, -0650, -0659, -0386); no route from the network, updated in `Cargo.lock` anyway |
 | 23 | `0023-Reach-a-printer-over-BLE-only-on-request-…` | The T50 series also speaks BLE, but doesn't advertise its service, so supvan-cups only ever used Classic Bluetooth. `SUPVAN_TRANSPORT=ble` uses BLE only and, for a printer paired over Classic Bluetooth, asks BlueZ to connect over BLE (first step towards Bluetooth proxies) |
 | 24 | `0024-Reach-printers-through-Home-Assistant-s-Bluetooth-…` | Reaches printers through Home Assistant's Bluetooth (an ESPHome Bluetooth proxy or its adapter) with the Stickerbox integration: `SUPVAN_TRANSPORT=ha`, `SUPVAN_HA_URL`, a token. The link is held only while printing or checking. `supvan-cli … ha://<address>` too |
+| 25 | `0025-Never-report-labels-as-printed-that-the-printer-didn.patch` | A run ends only when the printer's label counter shows every label (T50M Pro, or a counter seen working). A label the printer gave up on is printed again on the retry instead of being reported printed |
 
 Each patch's commit message explains the why and how in detail
 (`git -C /opt/supvan-cups log`, or the top of each `.patch` file). What you
@@ -292,12 +294,12 @@ raster page 0: 8000x16000 dots is more than 40000000 pixels
 
 ## Updating supvan-cups (git)
 
-`/opt/supvan-cups` is upstream plus our twenty-four commits.
+`/opt/supvan-cups` is upstream plus our twenty-five commits.
 
 ```bash
 cd /opt/supvan-cups
 git status                 # must be clean
-git log --oneline -24      # our twenty-four commits on top of upstream
+git log --oneline -25      # our twenty-five commits on top of upstream
 git fetch origin
 git rebase origin/master   # replays our commits onto the new upstream
 make build
@@ -320,7 +322,7 @@ make build && systemctl stop supvan-printer-app && make install && systemctl sta
 ```
 
 "Patch does not apply" / "already exists": `git am --abort`, then compare
-`git log --oneline -24` with the `patches/` folder — that patch is probably
+`git log --oneline -25` with the `patches/` folder — that patch is probably
 already in.
 
 From scratch: `install.sh` on a fresh server, or by hand: clone upstream,
@@ -998,6 +1000,23 @@ again when it's needed, at most every 30 s: switch it on and print.
 `supvan-cli probe ha://A4:93:40:…` (with `SUPVAN_HA_URL` set in the shell)
 checks the path by hand.
 
+**Coming from `SUPVAN_TRANSPORT=ble`:** in BLE mode the Stickerbox machine's
+Bluetooth holds the connection to the printer (BlueZ owns it, so it outlives
+supvan-cups), and the printer takes only one connection. Before switching to
+`ha`, let go of it and forget the printer on that machine:
+`bluetoothctl disconnect A4:93:40:…` and `bluetoothctl remove A4:93:40:…`.
+
+**When it's slow or labels need a retry.** A new link is left alone for
+`SUPVAN_HA_SETTLE` seconds (5) before use. Writes or printer replies slower
+than a second are logged (`ha: slow link …`, `ha: no reply …`), and every
+link logs a summary when it closes (`ha: link to … closed: …`). In Home
+Assistant, the Stickerbox integration logs writes slower than a second as
+warnings (and every write and reply with debug logging on). Stalls of
+10-20 s usually come from the proxy (weak Wi-Fi, an ESPHome device that
+keeps losing its connection to Home Assistant) or from Home Assistant being
+busy. A label the printer gave up on during such a stall is printed again
+(patch 25).
+
 **Security.** The token is an administrator's token for Home Assistant: it
 is kept in a root-only file (handed to the service as a systemd credential),
 not in the settings file. The connection is plain `http` (Home Assistant's
@@ -1017,6 +1036,7 @@ Current behaviour, verified with the simulated printer where possible.
 | Printer off / asleep / out of range before printing | Job held, retried every ≤ 30 s | "Waiting: Printer off or out of range…" |
 | No roll / roll empty / lid open before printing | Job held (recoverable reason) | "Waiting: Out of labels / Lid open…" |
 | Same during a multi-label run | Run fails, job held; on the retry it **resumes** after the labels that printed; the label that was printing when it stopped is printed again | "Waiting: … printing continues where it stopped" |
+| Printer gives up on a label but ends the run anyway (seen when a Bluetooth link stalls) | The label counter shows fewer labels than were sent: job held, the retry prints only the missing ones (patch 25). A second short count in a row is accepted, so a faulty counter can't reprint forever | "Waiting: Printer off or out of range" for a moment, then printed |
 | Printhead too hot | Run waits up to 3 min for it to cool; then the job is held and retried | "Waiting: Printer paused — printhead cooling down" |
 | Label jam / tag read error | `MEDIA_JAM` → held | Waiting: "Labels jammed" |
 | Different roll loaded than the design | Prints anyway (Windows path fits to the loaded roll) | Asks before printing |

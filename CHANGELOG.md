@@ -6,6 +6,16 @@ and `./install.sh`.
 
 ## Unreleased
 
+- A label the printer gives up on is no longer reported as printed (patch
+  25). The end of a run now also checks the printer's label counter (on the
+  T50M Pro, or once the counter was seen working); if labels are missing,
+  the job is held and the retry prints only those. Seen through Home
+  Assistant, where a printer that stalled right after connecting dropped a
+  label while it still counted as printed.
+- Home Assistant's Bluetooth: a new link is left alone for a few seconds
+  before use (`SUPVAN_HA_SETTLE`, 5 s), slow writes and replies are logged,
+  each link logs a summary when it closes, and an address with a leftover
+  placeholder is refused with a clear message.
 - Experimental: printing through Home Assistant's Bluetooth (patch 24). With
   the Stickerbox integration for Home Assistant
   (<https://github.com/matsck/stickerbox-ha>), supvan-cups reaches the
@@ -78,7 +88,7 @@ Entries below are from before the rename.
   such as Home Assistant; a headless mode with the API only.
 - **install.sh**: one script for first install, updates and uninstall; looks
   first, then asks per step; live view of every step.
-- **supvan-cups**: twenty-four patches (`patches/`, MIT) — continuous runs,
+- **supvan-cups**: twenty-five patches (`patches/`, MIT) — continuous runs,
   resuming interrupted jobs, cancelling, leaving labels out of a running job,
   printer details and log for local tools, several printers, and more.
 

@@ -1,0 +1,345 @@
+From 88beab17d1cce7e49f285c25290bf33179d5dcac Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
+Date: Tue, 29 Dec 2026 11:38:56 +0000
+Subject: [PATCH 25/25] Never report labels as printed that the printer didn't
+ count
+
+A run counted as done once the printer lowered its printing flag. A
+printer can give up on a label without feeding it (seen right after a
+Bluetooth link through Home Assistant connected, while it stalled) and
+still lower the flag; the job was then reported printed with nothing out.
+
+Now the end of a run also checks the printer's label counter, which the
+resume logic already reads: if it shows fewer labels than were sent
+(after re-reading it for about a second, as it may lag the flag), the run
+fails with LabelsNotCounted. The job is held like after a dropped link
+and the retry prints only the labels the counter doesn't show.
+
+Only where the counter is known to work: models verified to count
+reliably (the T50M Pro; trust_label_counter, set from discovery), or a
+connection where the counter was seen advancing. A second short count in
+a row is accepted with a warning, so a misbehaving counter can't cause
+endless reprints. Printers without a counter behave as before.
+---
+ crates/supvan-app/src/device.rs     |  14 +++
+ crates/supvan-app/src/ipp_server.rs |   1 +
+ crates/supvan-app/src/job.rs        |   3 +
+ crates/supvan-proto/src/error.rs    |   6 ++
+ crates/supvan-proto/src/printer.rs  | 160 +++++++++++++++++++++++++++-
+ 5 files changed, 183 insertions(+), 1 deletion(-)
+
+diff --git a/crates/supvan-app/src/device.rs b/crates/supvan-app/src/device.rs
+index b43f566..f9225f5 100644
+--- a/crates/supvan-app/src/device.rs
++++ b/crates/supvan-app/src/device.rs
+@@ -195,6 +195,9 @@ async fn rediscover_through_ha(slug: &str) -> Option<SupvanTransports> {
+         "device: {slug} is back, through Home Assistant at {}",
+         found.address
+     );
++    if let Some(model) = supvan_discover::models::bt_model_for_name(&found.name) {
++        note_model(model);
++    }
+     register_supvan(slug, None, None, None, Some(found.address));
+     SUPVAN_MAP.lock().unwrap().get(slug).cloned()
+ }
+@@ -204,6 +207,17 @@ async fn rediscover_through_ha(_slug: &str) -> Option<SupvanTransports> {
+     None
+ }
+ 
++/// Models whose label counter is verified to be reliable: a run they end
++/// without counting every label is resumed instead of reported as printed.
++const COUNTING_MODELS: &[&str] = &["T50M Pro"];
++
++/// A printer of `model` is in use.
++pub fn note_model(model: &str) {
++    if COUNTING_MODELS.contains(&model) {
++        supvan_proto::printer::trust_label_counter(true);
++    }
++}
++
+ /// For a printer reached through Home Assistant: its address and whether a
+ /// link is open right now. `None` for any other printer.
+ #[cfg(feature = "ha")]
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index bcd3180..b6ab165 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -244,6 +244,7 @@ impl DeviceBackend for SupvanDeviceBackend {
+                 .map(|u| u.model_name.clone())
+                 .or_else(|| models::bt_model_for_name(&name).map(str::to_string))
+                 .unwrap_or_else(|| "T50 Series".to_string());
++            crate::device::note_model(&model);
+             let info = format!("Supvan {model} {name}");
+             let address = bt
+                 .as_ref()
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 6b6b0f9..9f45626 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -407,6 +407,9 @@ pub fn failure_from_status(s: &PrinterStatus, context: &str) -> JobFailure {
+ fn failure_from_proto(e: ProtoError, context: &str) -> JobFailure {
+     let reasons = match &e {
+         ProtoError::Io(_) => PrinterReason::OFFLINE,
++        // Retried like a dropped link: the job is held and the next attempt
++        // prints only the labels the counter doesn't show.
++        ProtoError::LabelsNotCounted { .. } => PrinterReason::OFFLINE,
+         _ => PrinterReason::OTHER,
+     };
+     JobFailure::new(reasons, format!("{context}: {e}"))
+diff --git a/crates/supvan-proto/src/error.rs b/crates/supvan-proto/src/error.rs
+index 6cfd9cc..d8d118e 100644
+--- a/crates/supvan-proto/src/error.rs
++++ b/crates/supvan-proto/src/error.rs
+@@ -30,6 +30,12 @@ pub enum Error {
+     #[error("BLE: {0}")]
+     BleSetup(String),
+ 
++    /// The printer ended a run (its printing flag dropped) but its label
++    /// counter shows fewer labels than were sent: some never came out. Worth
++    /// a retry, which resumes after the labels that did.
++    #[error("the printer finished, but its counter shows {counted} of {labels} label(s) printed")]
++    LabelsNotCounted { counted: usize, labels: usize },
++
+     /// Talking to Home Assistant failed (address, token, integration, or
+     /// the printer link it holds).
+     #[error("Home Assistant: {0}")]
+diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
+index 034e27b..592fa2d 100644
+--- a/crates/supvan-proto/src/printer.rs
++++ b/crates/supvan-proto/src/printer.rs
+@@ -18,6 +18,9 @@ const STATUS_POLL: Duration = Duration::from_millis(100);
+ const READY_WAIT: Duration = Duration::from_secs(6);
+ const PRINTING_WAIT: Duration = Duration::from_secs(6);
+ const COMPLETION_WAIT: Duration = Duration::from_secs(30);
++/// Extra status reads, STATUS_POLL apart, for a label counter that lags the
++/// printing flag at the end of a run.
++const COUNT_RECHECKS: usize = 10;
+ 
+ /// Both vendor tools poll status in a tight loop until `BufSta` clears before
+ /// each block (Android every 20 ms, Electron every 5 ms). The budget has to
+@@ -45,6 +48,19 @@ fn ble_target(target: &str) -> Option<&str> {
+         .or_else(|| target.strip_prefix("ble:"))
+ }
+ 
++/// Whether the printers in use count finished labels reliably (set by the
++/// application for models where that is verified, see
++/// [`trust_label_counter`]).
++static COUNTER_TRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Tell supvan-cups that the printers in use count finished labels
++/// reliably (verified on the T50M Pro): a run whose printing flag drops
++/// before the counter reaches the number of labels then counts as
++/// interrupted, and a resume reprints only the labels that didn't come out.
++pub fn trust_label_counter(trusted: bool) {
++    COUNTER_TRUSTED.store(trusted, std::sync::atomic::Ordering::Relaxed);
++}
++
+ /// High-level printer interface over a pluggable transport.
+ pub struct Printer {
+     transport: Box<dyn Transport>,
+@@ -59,6 +75,15 @@ pub struct Printer {
+     run_start: std::sync::atomic::AtomicU32,
+     run_total: std::sync::atomic::AtomicU32,
+     run_peak: std::sync::atomic::AtomicU32,
++    /// The counter advanced during a run on this connection.
++    counter_seen: std::sync::atomic::AtomicBool,
++    /// Trust the counter on this connection regardless of the global setting
++    /// (tests).
++    counter_trusted: std::sync::atomic::AtomicBool,
++    /// Runs in a row whose counter came up short at the end. A second one in
++    /// a row is accepted (the counter is then the likelier fault), so a
++    /// misbehaving counter can't cause endless reprints.
++    short_streak: std::sync::atomic::AtomicU32,
+ }
+ 
+ /// How a run ended: the result, plus how many labels are known to be done.
+@@ -85,6 +110,9 @@ impl Printer {
+             run_start: std::sync::atomic::AtomicU32::new(u32::MAX),
+             run_total: std::sync::atomic::AtomicU32::new(0),
+             run_peak: std::sync::atomic::AtomicU32::new(0),
++            counter_seen: std::sync::atomic::AtomicBool::new(false),
++            counter_trusted: std::sync::atomic::AtomicBool::new(false),
++            short_streak: std::sync::atomic::AtomicU32::new(0),
+         }
+     }
+ 
+@@ -172,6 +200,9 @@ impl Printer {
+                 let done = u32::from(s.print_count.wrapping_sub(start as u16));
+                 if done <= self.run_total.load(Relaxed) {
+                     self.run_peak.fetch_max(done, Relaxed);
++                    if done > 0 {
++                        self.counter_seen.store(true, Relaxed);
++                    }
+                 }
+             }
+         }
+@@ -644,9 +675,56 @@ impl Printer {
+                 "printer stopped with data still buffered — the page did not finish".into(),
+             ));
+         }
++        self.check_counted(pages.len()).await?;
+         log::info!("print complete");
+         Ok(())
+     }
++
++    /// The printing flag dropped: check the printer also counted every
++    /// label. A printer can give up on a label without feeding it (seen when
++    /// a link stalls right after connecting) and still lower the flag; that
++    /// run must not count as printed. Only with a counter known to work
++    /// ([`trust_label_counter`], or seen advancing in an earlier run on this
++    /// connection); the
++    /// count may lag the flag a little, so it is read a few more times.
++    async fn check_counted(&self, labels: usize) -> Result<()> {
++        use std::sync::atomic::Ordering::Relaxed;
++        let trusted = COUNTER_TRUSTED.load(Relaxed)
++            || self.counter_trusted.load(Relaxed)
++            || self.counter_seen.load(Relaxed);
++        if self.run_start.load(Relaxed) == u32::MAX || !trusted {
++            return Ok(());
++        }
++        let mut done = self.run_peak.load(Relaxed) as usize;
++        for _ in 0..COUNT_RECHECKS {
++            if done >= labels {
++                break;
++            }
++            tokio::time::sleep(STATUS_POLL).await;
++            let _ = self.query_status().await;
++            done = self.run_peak.load(Relaxed) as usize;
++        }
++        if done >= labels {
++            self.short_streak.store(0, Relaxed);
++            return Ok(());
++        }
++        if self.short_streak.fetch_add(1, Relaxed) >= 1 {
++            self.short_streak.store(0, Relaxed);
++            log::warn!(
++                "the printer finished, but its counter shows {done} of {labels} label(s) again; \
++                 trusting the printing flag this time"
++            );
++            return Ok(());
++        }
++        log::warn!(
++            "the printer finished, but its counter shows {done} of {labels} label(s) printed: \
++             the missing ones are printed again"
++        );
++        Err(Error::LabelsNotCounted {
++            counted: done,
++            labels,
++        })
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -793,6 +871,13 @@ mod tests {
+             resets_on_stop: bool,
+             /// Status polls answered since the job was broken off.
+             polls_since_stop: usize,
++            /// Labels the printer gives up on without counting them (the
++            /// first ones of each run), though it still lowers the flag.
++            uncounted: usize,
++            /// Status polls after the last label for which the counter still
++            /// shows one label less.
++            lag_polls: usize,
++            polls_after_done: usize,
+         }
+ 
+         impl Counting {
+@@ -843,6 +928,9 @@ mod tests {
+                         } else if s.printing && s.drained >= total {
+                             s.printing = false;
+                         }
++                        if !s.printing && total > 0 && s.drained >= total {
++                            s.polls_after_done += 1;
++                        }
+                     }
+                     _ => {}
+                 }
+@@ -874,7 +962,11 @@ mod tests {
+                     print_count: if s.resets_on_stop && s.polls_since_stop > 1 {
+                         0
+                     } else {
+-                        s.base_count.wrapping_add(s.printed() as u16)
++                        let mut n = s.printed().saturating_sub(s.uncounted);
++                        if n > 0 && s.polls_after_done > 0 && s.polls_after_done <= s.lag_polls {
++                            n -= 1;
++                        }
++                        s.base_count.wrapping_add(n as u16)
+                     },
+                     ..Default::default()
+                 })
+@@ -977,6 +1069,72 @@ mod tests {
+             assert_eq!(report.printed, 4);
+         }
+ 
++        fn trusting(printer: Printer) -> Printer {
++            printer
++                .counter_trusted
++                .store(true, std::sync::atomic::Ordering::Relaxed);
++            printer
++        }
++
++        #[tokio::test]
++        async fn a_label_the_printer_never_counted_is_not_printed() {
++            let labels = labels();
++            let one: Vec<&[[u8; PRINT_BUF_SIZE]]> = vec![&labels[0][..]];
++            let (printer, _) = counting_printer(&labels[..1], |c| c.uncounted = 1);
++            let printer = trusting(printer);
++            let report = printer.print_run_tracked(&one).await;
++            let err = report
++                .result
++                .expect_err("flag dropped, counter didn't move");
++            assert!(err.to_string().contains("counter shows 0 of 1"), "{err}");
++            assert_eq!(report.printed, 0, "a resume reprints it");
++        }
++
++        #[tokio::test]
++        async fn a_short_count_after_some_labels_reprints_only_the_rest() {
++            let labels = four_labels();
++            let refs: Vec<&[[u8; PRINT_BUF_SIZE]]> = labels.iter().map(|l| &l[..]).collect();
++            let (printer, _) = counting_printer(&labels, |c| c.uncounted = 1);
++            let report = trusting(printer).print_run_tracked(&refs).await;
++            assert!(report.result.is_err());
++            assert_eq!(report.printed, 3, "three of four counted");
++        }
++
++        #[tokio::test]
++        async fn a_counter_lagging_the_flag_is_waited_for() {
++            let labels = four_labels();
++            let refs: Vec<&[[u8; PRINT_BUF_SIZE]]> = labels.iter().map(|l| &l[..]).collect();
++            let (printer, _) = counting_printer(&labels, |c| c.lag_polls = 3);
++            let report = trusting(printer).print_run_tracked(&refs).await;
++            assert!(report.result.is_ok(), "{:?}", report.result);
++            assert_eq!(report.printed, 4);
++        }
++
++        #[tokio::test]
++        async fn a_counter_short_twice_in_a_row_is_overruled() {
++            // Never endless reprints: the second short run in a row counts.
++            let labels = labels();
++            let one: Vec<&[[u8; PRINT_BUF_SIZE]]> = vec![&labels[0][..]];
++            let (printer, state) = counting_printer(&labels[..1], |c| c.uncounted = 1);
++            let printer = trusting(printer);
++            assert!(printer.print_run_tracked(&one).await.result.is_err());
++            {
++                let mut s = state.lock().unwrap();
++                (s.drained, s.committed, s.polls_after_done) = (0, 0, 0);
++            }
++            let again = printer.print_run_tracked(&one).await;
++            assert!(again.result.is_ok(), "{:?}", again.result);
++        }
++
++        #[tokio::test]
++        async fn an_untrusted_counter_is_not_checked() {
++            // Neither trusted nor seen moving on this connection: as before.
++            let labels = labels();
++            let one: Vec<&[[u8; PRINT_BUF_SIZE]]> = vec![&labels[0][..]];
++            let (printer, _) = counting_printer(&labels[..1], |c| c.uncounted = 1);
++            assert!(printer.print_run_tracked(&one).await.result.is_ok());
++        }
++
+         #[tokio::test]
+         async fn a_hot_head_is_waited_out_not_failed() {
+             let labels = four_labels();
+-- 
+2.43.0
+
