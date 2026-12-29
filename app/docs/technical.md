@@ -234,7 +234,7 @@ Twenty-three commits on top of upstream `908430b`, in `patches/` (apply in order
 | 22 | `0022-Update-serde_json-and-tokio-…` | serde_json and tokio had security advisories (RUSTSEC-2026-0649, -0650, -0659, -0386); no route from the network, updated in `Cargo.lock` anyway |
 | 23 | `0023-Reach-a-printer-over-BLE-only-on-request-…` | The T50 series also speaks BLE, but doesn't advertise its service, so supvan-cups only ever used Classic Bluetooth. `SUPVAN_TRANSPORT=ble` uses BLE only and, for a printer paired over Classic Bluetooth, asks BlueZ to connect over BLE (first step towards Bluetooth proxies) |
 | 24 | `0024-Reach-printers-through-Home-Assistant-s-Bluetooth-…` | Reaches printers through Home Assistant's Bluetooth (an ESPHome Bluetooth proxy or its adapter) with the Stickerbox integration: `SUPVAN_TRANSPORT=ha`, `SUPVAN_HA_URL`, a token. The link is held only while printing or checking. `supvan-cli … ha://<address>` too |
-| 25 | `0025-Never-report-labels-as-printed-that-the-printer-didn.patch` | A run ends only when the printer's label counter shows every label (T50M Pro, or a counter seen working). A label the printer gave up on is printed again on the retry instead of being reported printed |
+| 25 | `0025-Never-report-labels-as-printed-that-the-printer-didn.patch` | A run ends only when the printer's label counter shows every label (T50M Pro, or a counter seen working). A label the printer gave up on is printed again on the retry; if it's missing a second time in a row, the print fails with a message instead of being reported printed |
 
 Each patch's commit message explains the why and how in detail
 (`git -C /opt/supvan-cups log`, or the top of each `.patch` file). What you
@@ -1036,7 +1036,7 @@ Current behaviour, verified with the simulated printer where possible.
 | Printer off / asleep / out of range before printing | Job held, retried every ≤ 30 s | "Waiting: Printer off or out of range…" |
 | No roll / roll empty / lid open before printing | Job held (recoverable reason) | "Waiting: Out of labels / Lid open…" |
 | Same during a multi-label run | Run fails, job held; on the retry it **resumes** after the labels that printed; the label that was printing when it stopped is printed again | "Waiting: … printing continues where it stopped" |
-| Printer gives up on a label but ends the run anyway (seen when a Bluetooth link stalls) | The label counter shows fewer labels than were sent: job held, the retry prints only the missing ones (patch 25). A second short count in a row is accepted, so a faulty counter can't reprint forever | "Waiting: Printer off or out of range" for a moment, then printed |
+| Printer gives up on a label but ends the run anyway (seen when earlier labels weren't torn off, or a Bluetooth link stalled) | The label counter shows fewer labels than were sent: job held, the retry prints only the missing ones (patch 25). A second short count in a row fails the print instead (no endless reprints, never reported printed) | "Waiting: Printer off or out of range" for a moment, then printed; after a second miss "failed: the printer didn't confirm … twice in a row: check the printer …" with *Retry* |
 | Printhead too hot | Run waits up to 3 min for it to cool; then the job is held and retried | "Waiting: Printer paused — printhead cooling down" |
 | Label jam / tag read error | `MEDIA_JAM` → held | Waiting: "Labels jammed" |
 | Different roll loaded than the design | Prints anyway (Windows path fits to the loaded roll) | Asks before printing |

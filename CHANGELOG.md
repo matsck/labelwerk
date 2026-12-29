@@ -9,9 +9,11 @@ and `./install.sh`.
 - A label the printer gives up on is no longer reported as printed (patch
   25). The end of a run now also checks the printer's label counter (on the
   T50M Pro, or once the counter was seen working); if labels are missing,
-  the job is held and the retry prints only those. Seen through Home
-  Assistant, where a printer that stalled right after connecting dropped a
-  label while it still counted as printed.
+  the job is held and the retry prints only those. If they're missing a
+  second time in a row, the print fails with a message to check the printer
+  (earlier labels not torn off, paper path) instead of being reported
+  printed. Seen through Home Assistant, where a printer dropped labels
+  while they still counted as printed.
 - Home Assistant's Bluetooth: a new link is left alone for a few seconds
   before use (`SUPVAN_HA_SETTLE`, 5 s), slow writes and replies are logged,
   each link logs a summary when it closes, and an address with a leftover

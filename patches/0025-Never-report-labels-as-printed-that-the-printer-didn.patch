@@ -1,8 +1,7 @@
-From 88beab17d1cce7e49f285c25290bf33179d5dcac Mon Sep 17 00:00:00 2001
+From 72ce7b665afe1e2c3a55476ada4ba837de0266ab Mon Sep 17 00:00:00 2001
 From: Stickerbox <stickerbox@localhost>
 Date: Tue, 29 Dec 2026 11:38:56 +0000
-Subject: [PATCH 25/25] Never report labels as printed that the printer didn't
- count
+Subject: [PATCH] Never report labels as printed that the printer didn't count
 
 A run counted as done once the printer lowered its printing flag. A
 printer can give up on a label without feeding it (seen right after a
@@ -18,15 +17,18 @@ and the retry prints only the labels the counter doesn't show.
 Only where the counter is known to work: models verified to count
 reliably (the T50M Pro; trust_label_counter, set from discovery), or a
 connection where the counter was seen advancing. A second short count in
-a row is accepted with a warning, so a misbehaving counter can't cause
-endless reprints. Printers without a counter behave as before.
+a row fails the run for good (LabelsNotConfirmed, not retried) with a
+message for the person at the printer: check it (earlier labels not torn
+off, paper path) and print again. So a run is never reported printed when
+the counter says otherwise, and never reprinted endlessly. Printers
+without a counter behave as before.
 ---
  crates/supvan-app/src/device.rs     |  14 +++
  crates/supvan-app/src/ipp_server.rs |   1 +
- crates/supvan-app/src/job.rs        |   3 +
- crates/supvan-proto/src/error.rs    |   6 ++
- crates/supvan-proto/src/printer.rs  | 160 +++++++++++++++++++++++++++-
- 5 files changed, 183 insertions(+), 1 deletion(-)
+ crates/supvan-app/src/job.rs        |   7 ++
+ crates/supvan-proto/src/error.rs    |  16 +++
+ crates/supvan-proto/src/printer.rs  | 187 +++++++++++++++++++++++++++-
+ 5 files changed, 224 insertions(+), 1 deletion(-)
 
 diff --git a/crates/supvan-app/src/device.rs b/crates/supvan-app/src/device.rs
 index b43f566..f9225f5 100644
@@ -73,11 +75,17 @@ index bcd3180..b6ab165 100644
              let address = bt
                  .as_ref()
 diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
-index 6b6b0f9..9f45626 100644
+index 6b6b0f9..54200a9 100644
 --- a/crates/supvan-app/src/job.rs
 +++ b/crates/supvan-app/src/job.rs
-@@ -407,6 +407,9 @@ pub fn failure_from_status(s: &PrinterStatus, context: &str) -> JobFailure {
+@@ -405,8 +405,15 @@ pub fn failure_from_status(s: &PrinterStatus, context: &str) -> JobFailure {
+ }
+ 
  fn failure_from_proto(e: ProtoError, context: &str) -> JobFailure {
++    // Written for the person at the printer: shown as it is.
++    if matches!(e, ProtoError::LabelsNotConfirmed { .. }) {
++        return JobFailure::new(PrinterReason::OTHER, e.to_string());
++    }
      let reasons = match &e {
          ProtoError::Io(_) => PrinterReason::OFFLINE,
 +        // Retried like a dropped link: the job is held and the next attempt
@@ -87,10 +95,10 @@ index 6b6b0f9..9f45626 100644
      };
      JobFailure::new(reasons, format!("{context}: {e}"))
 diff --git a/crates/supvan-proto/src/error.rs b/crates/supvan-proto/src/error.rs
-index 6cfd9cc..d8d118e 100644
+index 6cfd9cc..ecda9ec 100644
 --- a/crates/supvan-proto/src/error.rs
 +++ b/crates/supvan-proto/src/error.rs
-@@ -30,6 +30,12 @@ pub enum Error {
+@@ -30,6 +30,22 @@ pub enum Error {
      #[error("BLE: {0}")]
      BleSetup(String),
  
@@ -100,11 +108,21 @@ index 6cfd9cc..d8d118e 100644
 +    #[error("the printer finished, but its counter shows {counted} of {labels} label(s) printed")]
 +    LabelsNotCounted { counted: usize, labels: usize },
 +
++    /// The same, a second time in a row: something keeps the printer from
++    /// printing (earlier labels not torn off, the paper path). Not retried
++    /// automatically.
++    #[error(
++        "the printer didn't confirm {missing} of {labels} label(s), twice in a row: check the printer \
++         (are the earlier labels torn off? is the paper path clear?) and print again",
++        missing = labels - counted
++    )]
++    LabelsNotConfirmed { counted: usize, labels: usize },
++
      /// Talking to Home Assistant failed (address, token, integration, or
      /// the printer link it holds).
      #[error("Home Assistant: {0}")]
 diff --git a/crates/supvan-proto/src/printer.rs b/crates/supvan-proto/src/printer.rs
-index 034e27b..592fa2d 100644
+index 034e27b..1d4bfdd 100644
 --- a/crates/supvan-proto/src/printer.rs
 +++ b/crates/supvan-proto/src/printer.rs
 @@ -18,6 +18,9 @@ const STATUS_POLL: Duration = Duration::from_millis(100);
@@ -173,7 +191,7 @@ index 034e27b..592fa2d 100644
                  }
              }
          }
-@@ -644,9 +675,56 @@ impl Printer {
+@@ -644,9 +675,64 @@ impl Printer {
                  "printer stopped with data still buffered — the page did not finish".into(),
              ));
          }
@@ -187,7 +205,9 @@ index 034e27b..592fa2d 100644
 +    /// a link stalls right after connecting) and still lower the flag; that
 +    /// run must not count as printed. Only with a counter known to work
 +    /// ([`trust_label_counter`], or seen advancing in an earlier run on this
-+    /// connection); the
++    /// connection). The first short count is retried (only the missing
++    /// labels); a second one in a row fails the run without a retry, so it
++    /// is neither reported printed nor reprinted endlessly. The
 +    /// count may lag the flag a little, so it is read a few more times.
 +    async fn check_counted(&self, labels: usize) -> Result<()> {
 +        use std::sync::atomic::Ordering::Relaxed;
@@ -211,12 +231,18 @@ index 034e27b..592fa2d 100644
 +            return Ok(());
 +        }
 +        if self.short_streak.fetch_add(1, Relaxed) >= 1 {
++            // Twice in a row: something stops the printer (labels not torn
++            // off, paper path, a faulty counter). Don't retry on our own and
++            // don't claim it printed: fail, and let the user look and retry.
 +            self.short_streak.store(0, Relaxed);
 +            log::warn!(
-+                "the printer finished, but its counter shows {done} of {labels} label(s) again; \
-+                 trusting the printing flag this time"
++                "the printer finished, but its counter shows {done} of {labels} label(s) again: \
++                 giving up on this run"
 +            );
-+            return Ok(());
++            return Err(Error::LabelsNotConfirmed {
++                counted: done,
++                labels,
++            });
 +        }
 +        log::warn!(
 +            "the printer finished, but its counter shows {done} of {labels} label(s) printed: \
@@ -230,7 +256,7 @@ index 034e27b..592fa2d 100644
  }
  
  #[cfg(test)]
-@@ -793,6 +871,13 @@ mod tests {
+@@ -793,6 +879,13 @@ mod tests {
              resets_on_stop: bool,
              /// Status polls answered since the job was broken off.
              polls_since_stop: usize,
@@ -244,7 +270,7 @@ index 034e27b..592fa2d 100644
          }
  
          impl Counting {
-@@ -843,6 +928,9 @@ mod tests {
+@@ -843,6 +936,9 @@ mod tests {
                          } else if s.printing && s.drained >= total {
                              s.printing = false;
                          }
@@ -254,7 +280,7 @@ index 034e27b..592fa2d 100644
                      }
                      _ => {}
                  }
-@@ -874,7 +962,11 @@ mod tests {
+@@ -874,7 +970,11 @@ mod tests {
                      print_count: if s.resets_on_stop && s.polls_since_stop > 1 {
                          0
                      } else {
@@ -267,7 +293,7 @@ index 034e27b..592fa2d 100644
                      },
                      ..Default::default()
                  })
-@@ -977,6 +1069,72 @@ mod tests {
+@@ -977,6 +1077,91 @@ mod tests {
              assert_eq!(report.printed, 4);
          }
  
@@ -313,8 +339,9 @@ index 034e27b..592fa2d 100644
 +        }
 +
 +        #[tokio::test]
-+        async fn a_counter_short_twice_in_a_row_is_overruled() {
-+            // Never endless reprints: the second short run in a row counts.
++        async fn a_counter_short_twice_in_a_row_fails_for_good() {
++            // Never endless reprints, and never "printed" when it wasn't:
++            // the second short run in a row fails without a retry.
 +            let labels = labels();
 +            let one: Vec<&[[u8; PRINT_BUF_SIZE]]> = vec![&labels[0][..]];
 +            let (printer, state) = counting_printer(&labels[..1], |c| c.uncounted = 1);
@@ -325,7 +352,25 @@ index 034e27b..592fa2d 100644
 +                (s.drained, s.committed, s.polls_after_done) = (0, 0, 0);
 +            }
 +            let again = printer.print_run_tracked(&one).await;
-+            assert!(again.result.is_ok(), "{:?}", again.result);
++            assert!(
++                matches!(
++                    again.result,
++                    Err(Error::LabelsNotConfirmed {
++                        counted: 0,
++                        labels: 1
++                    })
++                ),
++                "{:?}",
++                again.result
++            );
++            assert_eq!(again.printed, 0);
++            // The streak starts over: the next short count is retried again.
++            {
++                let mut s = state.lock().unwrap();
++                (s.drained, s.committed, s.polls_after_done) = (0, 0, 0);
++            }
++            let third = printer.print_run_tracked(&one).await;
++            assert!(matches!(third.result, Err(Error::LabelsNotCounted { .. })));
 +        }
 +
 +        #[tokio::test]
