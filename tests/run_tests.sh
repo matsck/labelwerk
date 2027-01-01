@@ -129,7 +129,7 @@ for suite in "${SUITES[@]}"; do
       python3 -c "import playwright" 2>/dev/null || { skip ui "pip install playwright && playwright install chromium"; continue; }
       start "$WORK/state" off || { failed+=(ui); continue; }
       export SB_KEY_FILE="$WORK/state/test.key"
-      for t in flow final multi devices dark overflow details logview preview doclinks templates; do
+      for t in flow final multi devices dark overflow details logview preview doclinks templates ingress; do
         (cd "$TESTS/ui" && timeout 400 python3 "$t.py") >"$WORK/ui-$t.log" 2>&1; rc=$?
         verdict "ui/$t" "$WORK/ui-$t.log" $rc
       done

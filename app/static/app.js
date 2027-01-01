@@ -51,6 +51,10 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+/** A server path relative to the page: Home Assistant serves the app under a
+ *  longer address (/api/hassio_ingress/…/), where "/api/…" is its own API. */
+const rel = (path) => path.replace(/^\/+/, "");
+
 async function api(path, opts = {}) {
   const init = { ...opts, headers: { "X-Stickerbox": "1", ...(opts.headers || {}) } };
   if (opts.json !== undefined) {
@@ -61,7 +65,7 @@ async function api(path, opts = {}) {
   delete init.json;
   let resp;
   try {
-    resp = await fetch(path, init);
+    resp = await fetch(rel(path), init);
   } catch (e) {
     throw new Error("Stickerbox is not reachable. Is its server on and connected?");
   }
@@ -117,7 +121,8 @@ async function ensureLogin() {
     try { state.auth = await api("/api/auth/login", { json: {} }); return true; }
     catch (e) { showLogin(e.message); return false; }
   }
-  showLogin();
+  showLogin(st.ha_app && !st.password_set
+    ? "No password yet. Open Stickerbox from Home Assistant's sidebar and set one under Settings → Access." : undefined);
   return false;
 }
 
@@ -156,6 +161,22 @@ async function changePasswordDialog() {
   } catch (e) { alertDialog("Not changed", e.message); }
 }
 
+/** In Home Assistant's app: the password for opening Stickerbox directly. */
+async function setPasswordDialog() {
+  const neu = el("input", { type: "password", autocomplete: "new-password", minlength: "8", maxlength: "200" });
+  const again = el("input", { type: "password", autocomplete: "new-password", minlength: "8", maxlength: "200" });
+  const field = (label, input) => el("label", { class: "field" }, el("span", { text: label }), input);
+  const v = await showDialog("Set password", [
+    field("New password (at least 8 characters)", neu), field("New password again", again),
+    el("p", { class: "muted small", text: "Devices logged in with an earlier password are signed out." }),
+  ], [{ label: "Cancel", value: "cancel" }, { label: "Set", value: "ok", primary: true }],
+  { onOpen: () => neu.focus() });
+  if (v !== "ok") return;
+  if (neu.value !== again.value) return alertDialog("Not set", "The two passwords don't match.");
+  try { await api("/api/auth/password", { json: { new: neu.value } }); } catch (e) { return alertDialog("Not set", e.message); }
+  renderAccess();
+}
+
 async function renderAccess() {
   const box = $("#access");
   let st, sessions = [], keys = [];
@@ -164,7 +185,12 @@ async function renderAccess() {
     if (st.via === "session") [sessions, keys] = await Promise.all([api("/api/auth/sessions"), api("/api/auth/keys")]);
   } catch (e) { box.replaceChildren(el("p", { class: "muted", text: e.message })); return; }
   const parts = [];
-  if (st.login) {
+  if (st.session && st.session.kind === "ingress") {
+    parts.push(el("p", { text: "You opened Stickerbox in Home Assistant, which takes care of the login." }));
+    parts.push(el("p", { class: "muted small", text: "To open Stickerbox directly too, set a port in the app's configuration in Home Assistant and a password here." }));
+    parts.push(el("p", { class: "btn-row" }, el("button", { type: "button", class: "btn small",
+      text: st.password_set ? "Set a new password" : "Set a password", onclick: setPasswordDialog })));
+  } else if (st.login) {
     parts.push(el("p", { text: "Login is on: every device needs the password once, then stays logged in." }));
     const row = el("p", { class: "btn-row" });
     if (st.session && st.session.kind === "login") row.append(el("button", { type: "button", class: "btn small", text: "Change password", onclick: changePasswordDialog }));
@@ -178,7 +204,7 @@ async function renderAccess() {
     parts.push(el("p", { class: "muted small", text: "Turn it on in the server's terminal: stickerbox-admin login on (or install.sh --login on)." }));
   }
   if (st.via === "session") {
-    parts.push(el("h3", { text: "Devices" }));
+    if (sessions.length) parts.push(el("h3", { text: "Devices" }));
     const others = sessions.filter((s) => !s.current);
     parts.push(el("ul", { class: "access-list" }, ...sessions.map((s) => el("li", {},
       el("span", { class: "access-name", text: s.device }),
@@ -442,7 +468,7 @@ const STATE_TEXT = { queued: "Queued", printing: "Printing", waiting: "Waiting",
 
 /** The pictures of a print's labels (the dots that print), for the queue. */
 function previewImg(q, n = 1) {
-  return el("img", { src: `/api/queue/${encodeURIComponent(q.id)}/preview/${n}`, alt: n === 1 && q.previews === 1
+  return el("img", { src: `api/queue/${encodeURIComponent(q.id)}/preview/${n}`, alt: n === 1 && q.previews === 1
     ? `Label: ${q.name}` : `Label ${n} of ${q.name}`, loading: "lazy", decoding: "async" });
 }
 
@@ -1756,7 +1782,7 @@ async function uploadFiles(fileList) {
         const fd = new FormData();
         fd.append("file", file);
         fd.append("size", state.size);
-        const resp = await fetch("/api/uploads", { method: "POST", body: fd, headers: { "X-Stickerbox": "1" } });
+        const resp = await fetch("api/uploads", { method: "POST", body: fd, headers: { "X-Stickerbox": "1" } });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.error || `Upload failed (${resp.status})`);
         upload = data;
@@ -1814,7 +1840,7 @@ async function refreshBatchForSize() {
 
 function pageUrl(entry, n, mode, rotate) {
   const q = new URLSearchParams({ size: state.size, mode, rotate: String(rotate), render: batch.render });
-  return `/api/uploads/${entry.upload.id}/pages/${n}.png?${q}`;
+  return `api/uploads/${entry.upload.id}/pages/${n}.png?${q}`;
 }
 
 function describePage(entry, p) {
@@ -2094,7 +2120,9 @@ async function renderHomeAssistant() {
       parts.push(el("p", { class: "btn-row" },
         el("button", { type: "button", class: "btn small", text: "Replace", onclick: () => haForm(box, st) }),
         el("button", { type: "button", class: "btn small ghost danger", text: "Turn off", onclick: async () => {
-          if (!(await confirmDialog("Stop printing through Home Assistant?", "The bridge key is removed from this server. Printers are reached over this server's own Bluetooth again.", "Turn off", true))) return;
+          if (!(await confirmDialog("Stop printing through Home Assistant?", state.auth && state.auth.ha_app
+            ? "The bridge key is removed. Stickerbox can't reach a printer until the integration sets it up again."
+            : "The bridge key is removed from this server. Printers are reached over this server's own Bluetooth again.", "Turn off", true))) return;
           try { await api("/api/homeassistant", { method: "DELETE" }); } catch (e) { alertDialog("Not changed", e.message); }
           renderHomeAssistant();
         } })));
@@ -2112,8 +2140,8 @@ function haForm(box, st) {
   const key = el("input", { type: "password", maxlength: "120", placeholder: "sbb_…", autocomplete: "off", "aria-label": "Bridge key from the Stickerbox integration", required: "" });
   const how = el("select", { "aria-label": "How to reach the printer" },
     el("option", { value: "ha", text: "Through Home Assistant only" }),
-    el("option", { value: "both", text: "This server's Bluetooth first, then Home Assistant" }));
-  if (st.transport) how.value = st.transport;
+    state.auth && state.auth.ha_app ? null : el("option", { value: "both", text: "This server's Bluetooth first, then Home Assistant" }));
+  if (st.transport && !(state.auth && state.auth.ha_app)) how.value = st.transport;
   box.replaceChildren(el("form", { class: "ha-form", onsubmit: async (ev) => {
     ev.preventDefault();
     const ok = await confirmDialog("Use Home Assistant's Bluetooth?",
@@ -2392,7 +2420,7 @@ async function openHelp(doc = "user-guide") {
   try { docs = await api("/api/docs"); } catch { docs = [{ id: "user-guide", title: "User guide" }]; }
   const tabs = $("#help-tabs");
   tabs.replaceChildren(...docs.map((d) => el("button", { type: "button", "aria-pressed": String(d.id === doc), text: d.title, "data-doc": d.id, onclick: () => openHelp(d.id) })));
-  $("#help-raw").href = `/docs/${doc}.md`;
+  $("#help-raw").href = `docs/${doc}.md`;
   const body = $("#help-body");
   body.textContent = "Loading…";
   if (!help.open) help.showModal();

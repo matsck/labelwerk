@@ -1,0 +1,83 @@
+# The Home Assistant app: builds the image for both kinds of machines, tests
+# it, and publishes it to ghcr.io under the version in
+# homeassistant/stickerbox/config.yaml. A version is published only once.
+name: ha-app
+
+on:
+  push:
+    branches: [main, ha-app]
+    paths: &paths
+      - app/**
+      - patches/**
+      - homeassistant/**
+      - repository.yaml
+      - tests/ha_app.py
+      - VERSION
+      - .dockerignore
+      - .github/workflows/ha-app.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/matsck/stickerbox-ha-app
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+
+      - name: Build
+        run: |
+          version=$(sed -n 's/^version: //p' homeassistant/stickerbox/config.yaml)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          docker build -f homeassistant/Dockerfile -t "$IMAGE:$version-${{ matrix.arch }}" \
+            --build-arg BUILD_VERSION="$version" --build-arg BUILD_ARCH="${{ matrix.arch }}" .
+
+      - name: Test
+        run: HA_APP_IMAGE="$IMAGE:$VERSION-${{ matrix.arch }}" python3 tests/ha_app.py
+
+      - name: Push
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "::notice::$VERSION is already published; raise the version to publish again."
+          else
+            docker push -q "$IMAGE:$VERSION-${{ matrix.arch }}"
+          fi
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - name: One image for both
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n 's/^version: //p' homeassistant/stickerbox/config.yaml)
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker manifest inspect "$IMAGE:$version" >/dev/null 2>&1 && exit 0
+          docker buildx imagetools create -t "$IMAGE:$version" "$IMAGE:$version-amd64" "$IMAGE:$version-aarch64"

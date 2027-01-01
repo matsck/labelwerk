@@ -1,0 +1,5 @@
+# Makes this repository an app repository for Home Assistant:
+# Settings -> Apps -> App store -> Repositories.
+name: Stickerbox
+url: https://github.com/matsck/stickerbox
+maintainer: matsck

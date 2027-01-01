@@ -12,7 +12,7 @@ IPP name (see [Useful commands](#useful-commands)).
 [Rules](#rules-that-must-hold) · [Access](#access-login-and-keys) · [API](#http-api) ·
 [Scripts and Home Assistant](#printing-from-scripts-and-home-assistant) ·
 [Home Assistant's Bluetooth](#printing-through-home-assistants-bluetooth-experimental) ·
-[Browser side](#browser-side) · [Security](#security) · [Memory](#memory) · [mDNS](#network-names-avahi-mdns) ·
+[Home Assistant app](#as-a-home-assistant-app-experimental) · [Browser side](#browser-side) · [Security](#security) · [Memory](#memory) · [mDNS](#network-names-avahi-mdns) ·
 [Printing from computers](#printing-from-computers) · [What happens when…](#what-happens-when) · [Troubleshooting](#troubleshooting) ·
 [Commands](#useful-commands) · [Testing](#development-and-testing)
 
@@ -1049,6 +1049,38 @@ busy. A label the printer gave up on during such a stall is printed again
   switch to the bridge key: remove `SUPVAN_HA_URL` and `SUPVAN_TRANSPORT`
   from `/etc/default/supvan-printer-app`, delete the token file, restart
   supvan-printer-app and set it up as above.
+
+## As a Home Assistant app (experimental)
+
+`homeassistant/` packages Stickerbox as an app for Home Assistant OS
+(`repository.yaml` makes the repository an app store). One image holds the
+web app and supvan-cups with the same patches; `homeassistant/run.py` does in
+it what install.sh and systemd do on a server.
+
+- **Services:** both run without root, as two users, and are started again
+  when they end. Their data is in `/data/stickerbox` and `/data/supvan`. The
+  secret they share is made new on each start.
+- **Printer:** only through Home Assistant's Bluetooth
+  (`SUPVAN_TRANSPORT=ha`), so the container gets no Bluetooth, USB or extra
+  rights.
+- **Port 8099 (ingress):** for the page in Home Assistant. It answers only to
+  the Supervisor's address (172.30.32.2), which passes on requests of people
+  logged in to Home Assistant; they need no second login and may manage
+  access. By default Home Assistant shows the page to administrators only.
+  `STICKERBOX_INGRESS_PORT` turns this port on; on a server it stays off.
+- **Port 8098:** the normal web app and API, with password and keys. Inside
+  Home Assistant's own network the integration uses it; for other devices it
+  is closed until a port is set in the app's configuration.
+- **Discovery:** on each start the app sends its address and a key made for
+  the integration to Home Assistant. The key is kept in
+  `/data/integration-key` and made again if it was revoked.
+- **Image:** `.github/workflows/ha-app.yml` builds and tests it for amd64 and
+  aarch64 and publishes it under the version in
+  `homeassistant/stickerbox/config.yaml`, once per version.
+
+Tests: `HA_APP_IMAGE=stickerbox-ha-app python3 tests/ha_app.py` runs the
+image next to a stand-in for the Supervisor; `tests/ui/ingress.py` opens the
+app in a frame under Home Assistant's kind of address.
 
 ## What happens when…
 

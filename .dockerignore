@@ -1,0 +1,9 @@
+# Only what homeassistant/Dockerfile copies.
+*
+!VERSION
+!LICENSE
+!app
+!patches
+!homeassistant/run.py
+app/state
+**/__pycache__

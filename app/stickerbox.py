@@ -69,6 +69,10 @@ SUPVAN_URL = env("SUPVAN_URL", "http://localhost:8631").rstrip("/")
 HEADLESS = env("HEADLESS").strip().lower() in ("1", "yes", "true", "on")
 HEADLESS_TEXT = ("Stickerbox runs in headless mode: the web interface is switched off and only\n"
                  "the API answers (STICKERBOX_HEADLESS=1 in /etc/default/stickerbox).\n")
+# As a Home Assistant app: a second port that only Home Assistant's ingress
+# proxy may use (see via_ingress). 0 = off, the normal case on a server.
+INGRESS_PORT = int(env("INGRESS_PORT", "0") or 0)
+INGRESS_PROXY = env("INGRESS_PROXY", "172.30.32.2")   # the Supervisor, fixed by Home Assistant
 PRINTER_URI_OVERRIDE = env("PRINTER_URI").strip()
 # Printer details supvan-cups serves on the loopback interface (patch 9).
 SUPVAN_INFO_URL = env("SUPVAN_INFO_URL", "http://127.0.0.1:8632/status.json")
@@ -140,10 +144,23 @@ for d in (TEMPLATES_DIR, UPLOADS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 
+def via_ingress() -> bool:
+    """Whether the request came in on the port for Home Assistant's ingress
+    (the app's page inside Home Assistant). SERVER_PORT is the listening
+    socket's port, not something the client sends."""
+    return bool(INGRESS_PORT) and request.environ.get("SERVER_PORT") == str(INGRESS_PORT)
+
+
 @app.before_request
 def _check_host():
     """Refuse requests addressed to a name other than this machine's (DNS
-    rebinding — see guard.host_allowed)."""
+    rebinding — see guard.host_allowed). On the ingress port the sender counts
+    instead: Home Assistant has checked who is logged in, and passes on
+    whatever name it was opened under."""
+    if via_ingress():
+        if request.remote_addr != INGRESS_PROXY:
+            return Response("This port is for Home Assistant only.\n", status=403, mimetype="text/plain")
+        return None
     if not guard.host_allowed(request.host):
         return Response(f"Stickerbox doesn't answer to the name {request.host[:100]!r}. Open it by "
                         "its IP address or labels.local, or add the name to "
@@ -157,6 +174,9 @@ LIMITER = auth.Limiter(limit=10, window=600)
 COOKIE = "sb_session"
 OLD_COOKIES = ("lw_session", "ls_session")   # set under the earlier names; still read
 PUBLIC_API = {"/api/auth/status", "/api/auth/login"}
+# Who a request through Home Assistant's ingress is: Home Assistant did the
+# login, so there is no session of our own (nothing stored, nothing to end).
+INGRESS_SESSION = {"id": "ingress", "kind": "ingress", "device": "Home Assistant", "created": None, "last_used": None}
 ID_PARAM_RE = re.compile(r"^[ks]_[0-9a-f]{12}$")
 
 
@@ -198,6 +218,9 @@ def _require_auth():
     g.auth = None
     path = request.path
     if not (path.startswith("/api/") or path.startswith("/docs/")):
+        return None
+    if via_ingress():
+        g.auth = ("session", INGRESS_SESSION)
         return None
     kind, entry, bad = _identify()
     if entry is not None:
@@ -257,13 +280,15 @@ def _trim_after_heavy_request(exc):
 def _security_headers(resp: Response):
     h = resp.headers
     h.setdefault("X-Content-Type-Options", "nosniff")
-    h.setdefault("X-Frame-Options", "DENY")
+    # Home Assistant shows the app in a frame of its own page (same origin).
+    framed = via_ingress()
+    h.setdefault("X-Frame-Options", "SAMEORIGIN" if framed else "DENY")
     h.setdefault("Referrer-Policy", "no-referrer")
     h.setdefault("Cross-Origin-Resource-Policy", "same-origin")
     h.setdefault("Content-Security-Policy",
                  "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
                  "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
-                 "frame-ancestors 'none'; form-action 'self'")
+                 "frame-ancestors " + ("'self'" if framed else "'none'") + "; form-action 'self'")
     return resp
 
 
@@ -882,7 +907,7 @@ def _auth_status() -> dict:
     data = AUTH.current()
     who = g.get("auth")
     return {"login": data["login"], "headless": HEADLESS, "password_set": bool(data["password"]),
-            "configured": AUTH.exists(), "logged_in": bool(who), "via": who[0] if who else None,
+            "configured": AUTH.exists(), "ha_app": bool(INGRESS_PORT), "logged_in": bool(who), "via": who[0] if who else None,
             "session": AUTH.public_session(who[1], who[1]["id"]) if who and who[0] == "session" else None,
             "key": AUTH.public_key(who[1]) if who and who[0] == "key" else None}
 
@@ -990,6 +1015,13 @@ def api_auth_key_revoke(kid: str):
 @app.post("/api/auth/password")
 def api_auth_password():
     me = _session_only()
+    if me["kind"] == "ingress":
+        # Home Assistant vouches for the person: set the password for the
+        # app's own port without knowing the old one.
+        body = json_body()
+        AUTH.set_password(body.get("new"))
+        EVENTS.add("info", "auth", "Password set from Home Assistant; devices logged in with the old one were signed out")
+        return jsonify(ok=True)
     if not AUTH.current()["login"] or me["kind"] != "login":
         raise UserError("Change the password while logged in with it (login is off: use stickerbox-admin).", 403)
     body = request.get_json(silent=True) or {}
@@ -2083,7 +2115,8 @@ def main() -> None:
         # Request bodies (up to 80 MB) are read before the login check; a
         # flood of them can make the service restart, no more - an accepted
         # risk (technical reference, Security).
-        serve(app, host=host, port=port, threads=6, connection_limit=60,
+        listen = f"{host}:{port}" + (f" {host}:{INGRESS_PORT}" if INGRESS_PORT else "")
+        serve(app, listen=listen, threads=6, connection_limit=60,
               max_request_body_size=app.config["MAX_CONTENT_LENGTH"], channel_timeout=60)
     except ImportError:
         app.run(host=host, port=port, threaded=True)

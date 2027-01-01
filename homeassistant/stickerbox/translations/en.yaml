@@ -1,0 +1,2 @@
+network:
+  8098/tcp: Stickerbox without Home Assistant (needs a password, see the documentation)

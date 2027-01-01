@@ -117,6 +117,19 @@ and shows it once. Then open
 http://labels.local (or the server's IP address), log in and print a test
 label for each size under Settings > Label sizes.
 
+### In Home Assistant (experimental)
+
+With Home Assistant OS, Stickerbox can run as an app (formerly "add-on") on
+the same machine, without a server of its own. It needs the
+[Stickerbox integration](https://github.com/matsck/stickerbox-ha) and reaches
+the printer through Home Assistant's Bluetooth.
+
+1. Settings → Apps → App store → ⋮ → Repositories: add
+   `https://github.com/matsck/stickerbox`.
+2. Install **Stickerbox** and start it.
+
+The app's [documentation](homeassistant/stickerbox/DOCS.md) has the rest.
+
 ## Update
 
 ```bash

@@ -1,0 +1,33 @@
+# Stickerbox as a Home Assistant app. The image is built by
+# .github/workflows/ha-app.yml from homeassistant/Dockerfile; its tag is the
+# version below, so raise the version with every change that should reach
+# Home Assistant.
+name: Stickerbox
+version: 1.3.0-beta.1
+slug: stickerbox
+description: Design and print labels on Supvan / Katasymbol T50 label printers
+url: https://github.com/matsck/stickerbox
+image: ghcr.io/matsck/stickerbox-ha-app
+stage: experimental
+arch:
+  - amd64
+  - aarch64
+# The page in Home Assistant's sidebar. Uploads are streamed, so files over
+# 16 MB get through.
+ingress: true
+ingress_port: 8099
+ingress_stream: true
+panel_icon: mdi:label
+panel_title: Stickerbox
+# Tells the Stickerbox integration the app's address and key.
+discovery:
+  - stickerbox
+# Opening Stickerbox without Home Assistant (own password): off by default.
+ports:
+  8098/tcp: null
+ports_description:
+  8098/tcp: Stickerbox without Home Assistant (needs a password, see the documentation)
+# Uploaded files are kept for a day at most; no need to back them up.
+backup_exclude:
+  - "stickerbox/uploads"
+timeout: 20

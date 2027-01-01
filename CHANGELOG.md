@@ -6,6 +6,12 @@ and `./install.sh`.
 
 ## Unreleased
 
+- Experimental: Stickerbox as a Home Assistant app (`homeassistant/`). The
+  web app and the printer service run in one container on the Home Assistant
+  machine, Stickerbox opens in Home Assistant's sidebar with Home
+  Assistant's login, and the printer is reached through the integration's
+  bridge. An own port with a password is there, but off. On a server nothing
+  changes.
 - Printing through Home Assistant's Bluetooth no longer needs a Home
   Assistant access token (patch 26). The Stickerbox integration (0.2) makes
   a bridge key that opens its printer bridge and nothing else in Home

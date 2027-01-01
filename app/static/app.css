@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later — Copyright (C) 2026 the Stickerbox authors */
-@font-face { font-family: "SB Sans"; src: url("/fonts/DejaVuSans.ttf"); font-weight: 400; font-style: normal; }
-@font-face { font-family: "SB Sans"; src: url("/fonts/DejaVuSans-Bold.ttf"); font-weight: 700; font-style: normal; }
-@font-face { font-family: "SB Sans"; src: url("/fonts/DejaVuSans-Oblique.ttf"); font-weight: 400; font-style: italic; }
-@font-face { font-family: "SB Sans"; src: url("/fonts/DejaVuSans-BoldOblique.ttf"); font-weight: 700; font-style: italic; }
-@font-face { font-family: "SB Serif"; src: url("/fonts/DejaVuSerif.ttf"); font-weight: 400; }
-@font-face { font-family: "SB Serif"; src: url("/fonts/DejaVuSerif-Bold.ttf"); font-weight: 700; }
-@font-face { font-family: "SB Mono"; src: url("/fonts/DejaVuSansMono.ttf"); font-weight: 400; }
-@font-face { font-family: "SB Mono"; src: url("/fonts/DejaVuSansMono-Bold.ttf"); font-weight: 700; }
+@font-face { font-family: "SB Sans"; src: url("fonts/DejaVuSans.ttf"); font-weight: 400; font-style: normal; }
+@font-face { font-family: "SB Sans"; src: url("fonts/DejaVuSans-Bold.ttf"); font-weight: 700; font-style: normal; }
+@font-face { font-family: "SB Sans"; src: url("fonts/DejaVuSans-Oblique.ttf"); font-weight: 400; font-style: italic; }
+@font-face { font-family: "SB Sans"; src: url("fonts/DejaVuSans-BoldOblique.ttf"); font-weight: 700; font-style: italic; }
+@font-face { font-family: "SB Serif"; src: url("fonts/DejaVuSerif.ttf"); font-weight: 400; }
+@font-face { font-family: "SB Serif"; src: url("fonts/DejaVuSerif-Bold.ttf"); font-weight: 700; }
+@font-face { font-family: "SB Mono"; src: url("fonts/DejaVuSansMono.ttf"); font-weight: 400; }
+@font-face { font-family: "SB Mono"; src: url("fonts/DejaVuSansMono-Bold.ttf"); font-weight: 700; }
 
 :root {
   --bg: #f4f5f3;
