@@ -4,6 +4,20 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
+## Unreleased
+
+- Printing through Home Assistant's Bluetooth no longer needs a Home
+  Assistant access token (patch 26). The Stickerbox integration (0.2) makes
+  a bridge key that opens its printer bridge and nothing else in Home
+  Assistant, and only reaches Supvan printers. Set it up from Home Assistant
+  (the integration hands the key over, after a warning) or paste it into
+  Stickerbox's new Settings → Home Assistant card, which also shows whether
+  it works and turns it off. Stickerbox passes the key to the printer
+  service through a local settings endpoint that answers only to a secret
+  the installer makes (`/etc/credstore/supvan-printer-app.config-key`); the
+  web app never stores or shows it. The older token setup keeps working,
+  with a warning to switch.
+
 ## 1.2.0 (2027-01-01)
 
 - A label the printer gives up on is no longer reported as printed (patch
@@ -90,7 +104,7 @@ Entries below are from before the rename.
   such as Home Assistant; a headless mode with the API only.
 - **install.sh**: one script for first install, updates and uninstall; looks
   first, then asks per step; live view of every step.
-- **supvan-cups**: twenty-five patches (`patches/`, MIT) — continuous runs,
+- **supvan-cups**: twenty-six patches (`patches/`, MIT) — continuous runs,
   resuming interrupted jobs, cancelling, leaving labels out of a running job,
   printer details and log for local tools, several printers, and more.
 

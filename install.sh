@@ -58,6 +58,8 @@ DEFAULTS="$P/etc/default"
 BIN="$P/usr/bin"
 SBIN="$P/usr/local/sbin"
 VARLIB="$P/var/lib"
+CREDSTORE="$P/etc/credstore"   # root-only secrets, handed to services as systemd credentials
+CONFIG_KEY="$CREDSTORE/supvan-printer-app.config-key"
 AVAHI="$P/etc/avahi"
 LOG="$P/var/log/stickerbox-install.log"
 LOCK="$P/run/stickerbox-install.lock"
@@ -854,7 +856,20 @@ apply_printing() {
   return 0
 }
 
+# The secret Stickerbox uses to change the printer service's Home Assistant
+# bridge settings (127.0.0.1:8632/ha-bridge). Root only; systemd hands it to
+# Stickerbox (LoadCredential) and supvan-cups reads it itself. Made once.
+ensure_config_key() {
+  install -d -m 700 "$CREDSTORE"
+  if [[ ! -s $CONFIG_KEY ]]; then
+    ( umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(36))' > "$CONFIG_KEY" )
+    note "Made the secret the two services share ($CONFIG_KEY, root only)"
+  fi
+  chmod 600 "$CONFIG_KEY"
+}
+
 step_supvan_service() {
+  ensure_config_key
   install -D -m 644 "$HERE/systemd/supvan-printer-app.service" "$UNITS/supvan-printer-app.service"
   merge_settings
   if (( ${#OLD_DROPINS[@]} )); then
@@ -945,6 +960,7 @@ step_app() {
   fi
   chmod 755 "$OPT/tools/stickerbox-admin" 2>/dev/null || true
   mkdir -p "$SBIN" && ln -sfn "$OPT/tools/stickerbox-admin" "$SBIN/stickerbox-admin"
+  ensure_config_key
   install -D -m 644 "$HERE/systemd/stickerbox.service" "$UNITS/stickerbox.service"
   systemctl daemon-reload
   systemctl enable -q stickerbox
@@ -1295,8 +1311,11 @@ uninstall() {
       && { rm -rf "$VARLIB/stickerbox" "$VARLIB/private/stickerbox" "$DEFAULTS/stickerbox"
            for o in "${OLD_NAMES[@]}"; do rm -rf "$VARLIB/${o:?}" "$VARLIB/private/${o:?}" "$DEFAULTS/${o:?}" "$DEFAULTS/$o.bak"; done
            good "Deleted"; }
-    ask "Delete the printer registration and settings ($VARLIB/supvan-printer-app, $DEFAULTS/supvan-printer-app)?" \
-      && { rm -rf "$VARLIB/supvan-printer-app" "$DEFAULTS/supvan-printer-app" "$DEFAULTS/supvan-printer-app.bak"; good "Deleted"; }
+    ask "Delete the printer registration and settings ($VARLIB/supvan-printer-app, $DEFAULTS/supvan-printer-app, the Home Assistant bridge and the services' shared secret)?" \
+      && { rm -rf "$VARLIB/supvan-printer-app" "$DEFAULTS/supvan-printer-app" "$DEFAULTS/supvan-printer-app.bak"
+           rm -f "$CONFIG_KEY" "$CREDSTORE/supvan-printer-app.ha-token"
+           rmdir "$CREDSTORE" 2>/dev/null || true
+           good "Deleted"; }
     [[ -d $SRC ]] && ask "Delete the supvan-cups source ($SRC)?" && { rm -rf "$SRC"; good "Deleted"; }
     note "Packages and Rust stay installed (remove Rust with: rustup self uninstall)."
   fi

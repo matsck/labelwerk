@@ -492,6 +492,9 @@ body.logged-out > :not(.login-screen):not(dialog) { display: none !important; }
 .key-row { display: flex; gap: .5rem; align-items: center; }
 .key-box { flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; }
 .warn-text { color: var(--warn, #b7791f); font-weight: 600; }
+.ha-form { display: grid; gap: .6rem; max-width: 34rem; }
+.ha-field { display: grid; gap: .2rem; }
+.ha-field span { font-size: .9em; }
 
 /* several printers */
 .printer-pick select { max-width: 11rem; }

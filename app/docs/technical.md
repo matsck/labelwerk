@@ -29,7 +29,7 @@ IPP name (see [Useful commands](#useful-commands)).
                                     label printer   (RFID tag on the roll → label size)
 ```
 
-- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-five local
+- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-six local
   patches) is the printer driver: protocol, roll detection, holding jobs while
   the printer is off, and an IPP Everywhere printer any OS can use.
 - **Stickerbox** never talks to the printer. It renders labels at the
@@ -197,7 +197,7 @@ Behaviour:
 | `SUPVAN_ALLOWED_HOSTS` | unset | *(patch 21)* Extra host names port 8631 answers to (comma-separated), besides IP addresses, names without a dot, `.local`, `.lan`, `.home.arpa`, `.internal`, `.localdomain` and the machine's name. Others get **421** — a web page can't reach the port under its own domain (DNS rebinding). |
 | `SUPVAN_MEDIA_FORM` | unset | *(patch 21)* `1` turns on supvan-cups' media form (`http://<vm>:8631/media/<name>`), which records a label size and writes it onto **blank** RFID tags (genuine tags are refused). Posts are accepted only from that page itself. Stickerbox doesn't use it. |
 | `SUPVAN_TRANSPORT` | `auto` | *(patches 23, 24, experimental)* `auto`: USB, then Classic Bluetooth, then BLE, then Home Assistant. `ble`: BLE only - the T50 series answers BLE on its Classic address (service `e0ff`, which it doesn't advertise). A printer paired over Classic Bluetooth also needs `Experimental = true` under `[General]` in `/etc/bluetooth/main.conf`: supvan-cups then sets BlueZ's `PreferredBearer` to `le` itself. `ha`: through Home Assistant's Bluetooth only, see [Printing through Home Assistant's Bluetooth](#printing-through-home-assistants-bluetooth-experimental). |
-| `SUPVAN_HA_URL` | unset | *(patch 24)* Home Assistant's address, e.g. `http://homeassistant.local:8123` (plain `http` only). With an access token in `/etc/credstore/supvan-printer-app.ha-token`, printers Home Assistant's Bluetooth sees can be used. |
+| `SUPVAN_HA_URL` | unset | *(patch 24)* Home Assistant's address (plain `http` only), for the older token setup: with an access token in `/etc/credstore/supvan-printer-app.ha-token` (or a bridge key there). Set, it wins over the settings made in Stickerbox or by the integration. Prefer the integration's setup, see [Printing through Home Assistant's Bluetooth](#printing-through-home-assistants-bluetooth-experimental). |
 | `SUPVAN_HA_IDLE` | `60` | *(patch 24)* Seconds a link through Home Assistant is kept after its last use. `0` = stay connected (status checked every 30 s, but a proxy slot is taken all the time). |
 | `SUPVAN_HA_SETTLE` | `5` | *(patch 24)* Seconds a new link through Home Assistant is left alone before it is used (`0` = off). Right after connecting, printer and proxy renegotiate the connection; prints sent in that moment have stalled. Costs this long on the first print after the link was released. |
 | `SUPVAN_HOST` | `0.0.0.0` | Listen address of port 8631. `127.0.0.1` = this machine only, not announced (patch 14); `install.sh --printing` sets it. |
@@ -235,6 +235,7 @@ Twenty-three commits on top of upstream `908430b`, in `patches/` (apply in order
 | 23 | `0023-Reach-a-printer-over-BLE-only-on-request-…` | The T50 series also speaks BLE, but doesn't advertise its service, so supvan-cups only ever used Classic Bluetooth. `SUPVAN_TRANSPORT=ble` uses BLE only and, for a printer paired over Classic Bluetooth, asks BlueZ to connect over BLE (first step towards Bluetooth proxies) |
 | 24 | `0024-Reach-printers-through-Home-Assistant-s-Bluetooth-…` | Reaches printers through Home Assistant's Bluetooth (an ESPHome Bluetooth proxy or its adapter) with the Stickerbox integration: `SUPVAN_TRANSPORT=ha`, `SUPVAN_HA_URL`, a token. The link is held only while printing or checking. `supvan-cli … ha://<address>` too |
 | 25 | `0025-Never-report-labels-as-printed-that-the-printer-didn.patch` | A run ends only when the printer's label counter shows every label (T50M Pro, or a counter seen working). A label the printer gave up on is printed again on the retry; if it's missing a second time in a row, the print fails with a message instead of being reported printed |
+| 26 | `0026-Home-Assistant-bridge-key-and-settings-endpoint.patch` | Reaches Home Assistant with the integration's bridge key (its own endpoint, nothing else in Home Assistant). The bridge settings live in a root-only file, changed through a local endpoint that answers only to the installer's secret; `SUPVAN_TRANSPORT` and `SUPVAN_HA_URL` still win |
 
 Each patch's commit message explains the why and how in detail
 (`git -C /opt/supvan-cups log`, or the top of each `.patch` file). What you
@@ -294,12 +295,12 @@ raster page 0: 8000x16000 dots is more than 40000000 pixels
 
 ## Updating supvan-cups (git)
 
-`/opt/supvan-cups` is upstream plus our twenty-five commits.
+`/opt/supvan-cups` is upstream plus our twenty-six commits.
 
 ```bash
 cd /opt/supvan-cups
 git status                 # must be clean
-git log --oneline -25      # our twenty-five commits on top of upstream
+git log --oneline -26      # our twenty-six commits on top of upstream
 git fetch origin
 git rebase origin/master   # replays our commits onto the new upstream
 make build
@@ -322,7 +323,7 @@ make build && systemctl stop supvan-printer-app && make install && systemctl sta
 ```
 
 "Patch does not apply" / "already exists": `git am --abort`, then compare
-`git log --oneline -25` with the `patches/` folder — that patch is probably
+`git log --oneline -26` with the `patches/` folder — that patch is probably
 already in.
 
 From scratch: `install.sh` on a fresh server, or by hand: clone upstream,
@@ -725,8 +726,8 @@ below is covered by the attack suites in `tests/`.
 | TCP 80 | Stickerbox | The page: anyone on the LAN; the API: only with the password (browser) or a key — or, with login off, any browser on the LAN |
 | TCP 8631 | supvan-cups (IPP) | `--printing local` (default for new installs): this machine only; `--printing network`: IPP clients on the LAN, no login — print dialogs (deprecated); web pages can't use it through a browser (patch 21) |
 | UDP 5353 | mDNS (Avahi, supvan-cups) | LAN only (link-local multicast) |
-| TCP 8632 | supvan-cups printer details, log lines, job progress; leave labels out of a job | **This machine only** (bound to 127.0.0.1) |
-| Outgoing, TCP 8123 | supvan-cups → Home Assistant (only with `SUPVAN_HA_URL`) | Nothing listens: supvan-cups connects out to Home Assistant's websocket API with a token |
+| TCP 8632 | supvan-cups printer details, log lines, job progress; leave labels out of a job; the Home Assistant bridge settings (`/ha-bridge`, only with the installer's secret) | **This machine only** (bound to 127.0.0.1) |
+| Outgoing, TCP 8123 | supvan-cups → Home Assistant (only when printing through Home Assistant) | Nothing listens: supvan-cups connects out to the integration's printer bridge with the bridge key |
 
 Port 8631 has no login of its own: with `--printing network`, any IPP
 client on the LAN can print, check, list and cancel jobs. New installs use
@@ -952,12 +953,12 @@ printer then doesn't have to be in range of the Stickerbox machine, only of
 a proxy. The T50 series speaks BLE as well as Classic Bluetooth (tested:
 printing, runs of several labels, darkness test, lid opened mid-run).
 
-How it fits together: supvan-cups connects out to Home Assistant's websocket
-API and logs in with an access token. The integration adds three commands
-there: list the printers Home Assistant sees, open a link to one, write to
-it. Home Assistant picks the adapter or proxy that hears the printer best.
-Everything else (the print protocol, resuming, darkness) stays in
-supvan-cups.
+How it fits together: supvan-cups connects out to Home Assistant, to the
+integration's printer bridge (`/api/stickerbox/bridge`), and logs in with a
+**bridge key** the integration made. The bridge knows three commands: list
+the printers Home Assistant sees, open a link to one, write to it. Home
+Assistant picks the adapter or proxy that hears the printer best. Everything
+else (the print protocol, resuming, darkness) stays in supvan-cups.
 
 **Connection slots.** A proxy has only a few connection slots, and every new
 connection makes the printer beep. So a link is opened for a print (or the
@@ -970,32 +971,28 @@ the link open instead, like a local Bluetooth printer. A printer that was
 off when the service started (so Home Assistant didn't list it) is looked up
 again when it's needed, at most every 30 s: switch it on and print.
 
-**Setting it up:**
+**Setting it up.** The proxy that hears the printer must allow active
+connections (ESPHome: `bluetooth_proxy: active: true`, the default).
 
-1. In Home Assistant: install the Stickerbox integration
-   (<https://github.com/matsck/stickerbox-ha>, through HACS) and add it under
-   Settings → Devices & services. The proxy that hears the printer must
-   allow active connections (ESPHome: `bluetooth_proxy: active: true`, the
-   default).
-2. In Home Assistant: your profile → Security → *Long-lived access tokens* →
-   create one (an administrator's: the commands are admin-only).
-3. On the Stickerbox machine, store the token so only root can read it:
+1. In Stickerbox: Settings → Access → Keys for programs → create a key
+   (e.g. "Home Assistant").
+2. In Home Assistant: install the Stickerbox integration
+   (<https://github.com/matsck/stickerbox-ha>, through HACS), then Settings →
+   Devices & services → *Add integration* → Stickerbox. Enter Stickerbox's
+   address and the key.
+3. The next screen asks whether Stickerbox may print through Home
+   Assistant's Bluetooth. Turn it on, check Home Assistant's address (as
+   Stickerbox reaches it, `http://`), and choose *Only through Home
+   Assistant*, or *Stickerbox's own Bluetooth first*. The integration hands
+   Stickerbox the bridge key; supvan-cups restarts once to use it.
 
-   ```bash
-   install -d -m 0700 /etc/credstore
-   ( umask 077; read -rsp "Token: " T; echo; printf '%s' "$T" > /etc/credstore/supvan-printer-app.ha-token )
-   ```
+Or by hand: the integration's options → *Show the bridge key*, then in
+Stickerbox Settings → Home Assistant → *Set up by hand*. Settings →
+Home Assistant shows what is set up, whether it works (the last error, or
+when it last connected), and turns it off.
 
-4. In `/etc/default/supvan-printer-app`:
-
-   ```bash
-   SUPVAN_TRANSPORT=ha
-   SUPVAN_HA_URL=http://homeassistant.local:8123
-   ```
-
-   then `systemctl restart supvan-printer-app`. The log shows `ha discover:
-   found T0… through Home Assistant`, then `linked to … through Home
-   Assistant` and, a minute later, `releasing the link`.
+The log shows `ha discover: found T0… through Home Assistant`, then `linked
+to … through Home Assistant` and, a minute later, `releasing the link`.
 
 `supvan-cli probe ha://A4:93:40:…` (with `SUPVAN_HA_URL` set in the shell)
 checks the path by hand.
@@ -1017,15 +1014,41 @@ keeps losing its connection to Home Assistant) or from Home Assistant being
 busy. A label the printer gave up on during such a stall is printed again
 (patch 25).
 
-**Security.** The token is an administrator's token for Home Assistant: it
-is kept in a root-only file (handed to the service as a systemd credential),
-not in the settings file. The connection is plain `http` (Home Assistant's
-own local address); like Home Assistant's own web page on `http`, the token
-crosses the local network unencrypted. `https` addresses are refused for
-now. Everything Home Assistant sends is checked before use (message size,
-hex, lengths, timeouts), and the integration accepts only well-formed
-requests from administrators, at most four printer links at once, and each
-link only from the connection that opened it.
+**Security.**
+
+- The bridge key opens the printer bridge and **nothing else** in Home
+  Assistant: it is not a Home Assistant token, and the bridge endpoint knows
+  only its three commands. Even those reach only Supvan printers (their
+  address prefix or a printer name) and open links only on the printer
+  services, so the key can't be used to write to other Bluetooth devices.
+  Whoever holds it could reach label printers near your proxies.
+- Wrong keys count as failed logins in Home Assistant (its "Login attempt
+  failed" notification, and its IP ban if that is on).
+- The integration's options replace the key (the old one stops working at
+  once; Stickerbox gets the new one if the integration handed it over) or
+  turn the bridge off (Stickerbox forgets the key, the bridge gets a new
+  one).
+- On the Stickerbox machine, the key lives in supvan-cups' state folder
+  (`/var/lib/supvan-printer-app/supvan-printer-app.ha-bridge.json`, root
+  only). Stickerbox's web app passes it on and never stores, shows or logs
+  it. Stickerbox runs without root, so it changes these settings through
+  supvan-cups' local settings endpoint (`127.0.0.1:8632/ha-bridge`), which
+  answers only to a secret the installer made
+  (`/etc/credstore/supvan-printer-app.config-key`, root only, handed to
+  Stickerbox as a systemd credential). Without that file the endpoint is
+  off; browser requests and foreign host names are refused.
+- The connection is plain `http` (Home Assistant's local address): like Home
+  Assistant's own web page on `http`, the key crosses the local network
+  unencrypted. `https` addresses are refused for now. Everything Home
+  Assistant sends is checked before use (message size, hex, lengths,
+  timeouts).
+- **The older setup** (a Home Assistant access token in
+  `/etc/credstore/supvan-printer-app.ha-token` with `SUPVAN_HA_URL` in
+  `/etc/default/supvan-printer-app`) still works, but such a token gives full
+  access to Home Assistant. Stickerbox's settings page warns about it;
+  switch to the bridge key: remove `SUPVAN_HA_URL` and `SUPVAN_TRANSPORT`
+  from `/etc/default/supvan-printer-app`, delete the token file, restart
+  supvan-printer-app and set it up as above.
 
 ## What happens when…
 

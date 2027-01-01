@@ -34,6 +34,7 @@ from PIL import Image, UnidentifiedImageError
 import auth
 import eventlog
 import guard
+import habridge
 import ipp
 import printers as printerbook
 import printqueue
@@ -1297,6 +1298,41 @@ def api_put_settings():
         EVENTS.add("info", "settings", "Changed " + "; ".join(changes))
         QUEUE.wake.set()
     return api_settings()
+
+
+# --------------------------------------------------------------------------
+# Home Assistant: printing through its Bluetooth (habridge.py)
+
+
+@app.get("/api/homeassistant")
+def api_homeassistant():
+    return jsonify(habridge.status(SUPVAN_INFO_URL))
+
+
+@app.put("/api/homeassistant")
+def api_put_homeassistant():
+    body = json_body()
+    set_by = body.get("set_by")
+    try:
+        out = habridge.set_bridge(SUPVAN_INFO_URL, body.get("url"), body.get("key"),
+                                  body.get("transport", "ha"), set_by)
+    except habridge.BridgeError as e:
+        raise UserError(str(e), e.status)
+    who = "the Home Assistant integration" if set_by == "integration" else "the settings page"
+    how = "through Home Assistant only" if body.get("transport", "ha") == "ha" else "this machine first, then Home Assistant"
+    EVENTS.add("info", "settings", f"Printing through Home Assistant's Bluetooth set up by {who} "
+               f"(Home Assistant at {habridge.check_url(body.get('url'))}, {how})")
+    return jsonify(out)
+
+
+@app.delete("/api/homeassistant")
+def api_delete_homeassistant():
+    try:
+        out = habridge.remove_bridge(SUPVAN_INFO_URL)
+    except habridge.BridgeError as e:
+        raise UserError(str(e), e.status)
+    EVENTS.add("info", "settings", "Printing through Home Assistant's Bluetooth removed")
+    return jsonify(out)
 
 
 @app.get("/api/geometry/<size>")

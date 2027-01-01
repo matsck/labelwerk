@@ -2061,9 +2061,84 @@ $("#run-labels").addEventListener("change", async (e) => {
   renderSettings();
 });
 
+/* Printing through Home Assistant's Bluetooth (see docs: "Home Assistant"). */
+async function renderHomeAssistant() {
+  const box = $("#ha-bridge");
+  let st;
+  try { st = await api("/api/homeassistant"); }
+  catch (e) { box.replaceChildren(el("p", { class: "muted", text: e.message })); return; }
+  const intro = el("p", { class: "muted", text: "Print through Home Assistant's Bluetooth: the printer then only has to be near an ESPHome Bluetooth proxy, not near this server. Needs the Stickerbox integration in Home Assistant." });
+  if (!st.available) {
+    box.replaceChildren(intro, el("p", { class: "muted small", text: st.reason === "update"
+      ? "Run install.sh on the server once more to use this here."
+      : st.reason }));
+    return;
+  }
+  const parts = [intro];
+  if (st.configured) {
+    const who = { integration: "the Home Assistant integration", settings: "this page", env: "the server's settings file" }[st.set_by] || st.set_by;
+    const how = st.transport === "both" ? "this server's Bluetooth first, then Home Assistant"
+      : st.running_transport === "ha" || st.transport === "ha" ? "through Home Assistant only" : "this server first, then Home Assistant";
+    parts.push(el("p", {}, el("strong", { text: "On: " }), `printers are reached ${how}.`));
+    parts.push(el("ul", { class: "access-list" },
+      el("li", {}, el("span", { class: "access-name", text: "Home Assistant" }), el("span", { class: "muted small", text: st.url || "?" })),
+      el("li", {}, el("span", { class: "access-name", text: "Set up by" }), el("span", { class: "muted small", text: who })),
+      el("li", {}, el("span", { class: "access-name", text: "Working" }), st.last_error
+        ? el("span", { class: "warn-text", text: st.last_error })
+        : el("span", { class: "muted small", text: st.last_ok ? `last connected ${fmtTime(st.last_ok)}` : "not used yet" }))));
+    if (!st.uses_bridge_key) parts.push(el("p", { class: "warn-text", text: "This uses a Home Assistant access token, which gives full access to Home Assistant. Replace it with the integration's bridge key, which only opens the printer bridge." }));
+    if (st.restart_pending) parts.push(el("p", { class: "muted small", text: "The printer service restarts to apply this as soon as no print is running." }));
+    if (st.source === "env") {
+      parts.push(el("p", { class: "muted small", text: "Set in the server's settings file (/etc/default/supvan-printer-app). Change or remove it there." }));
+    } else {
+      parts.push(el("p", { class: "btn-row" },
+        el("button", { type: "button", class: "btn small", text: "Replace", onclick: () => haForm(box, st) }),
+        el("button", { type: "button", class: "btn small ghost danger", text: "Turn off", onclick: async () => {
+          if (!(await confirmDialog("Stop printing through Home Assistant?", "The bridge key is removed from this server. Printers are reached over this server's own Bluetooth again.", "Turn off", true))) return;
+          try { await api("/api/homeassistant", { method: "DELETE" }); } catch (e) { alertDialog("Not changed", e.message); }
+          renderHomeAssistant();
+        } })));
+    }
+    box.replaceChildren(...parts);
+    return;
+  }
+  parts.push(el("p", { class: "muted small", text: "Easiest: add Stickerbox in Home Assistant (Settings → Devices & services → Stickerbox) and let it set this up. Or paste the integration's bridge key here." }));
+  parts.push(el("p", {}, el("button", { type: "button", class: "btn", text: "Set up by hand", onclick: () => haForm(box, st) })));
+  box.replaceChildren(...parts);
+}
+
+function haForm(box, st) {
+  const url = el("input", { type: "url", maxlength: "200", placeholder: "http://homeassistant.local:8123", value: st.url || "", "aria-label": "Home Assistant's address", required: "" });
+  const key = el("input", { type: "password", maxlength: "120", placeholder: "sbb_…", autocomplete: "off", "aria-label": "Bridge key from the Stickerbox integration", required: "" });
+  const how = el("select", { "aria-label": "How to reach the printer" },
+    el("option", { value: "ha", text: "Through Home Assistant only" }),
+    el("option", { value: "both", text: "This server's Bluetooth first, then Home Assistant" }));
+  if (st.transport) how.value = st.transport;
+  box.replaceChildren(el("form", { class: "ha-form", onsubmit: async (ev) => {
+    ev.preventDefault();
+    const ok = await confirmDialog("Use Home Assistant's Bluetooth?",
+      "The bridge key lets this server reach Supvan label printers through Home Assistant's Bluetooth. It gives no other access to Home Assistant. Anyone who can change settings here can see which Home Assistant it points to, but never the key itself.",
+      "Set up");
+    if (!ok) return;
+    try {
+      const r = await api("/api/homeassistant", { method: "PUT", json: { url: url.value, key: key.value, transport: how.value, set_by: "settings" } });
+      if (r.restart) alertDialog("Set up", "The printer service restarts to apply this as soon as no print is running.");
+    } catch (e) { alertDialog("Not set up", e.message); return; }
+    renderHomeAssistant();
+  } },
+    el("label", { class: "ha-field" }, el("span", { text: "Home Assistant's address" }), url),
+    el("label", { class: "ha-field" }, el("span", { text: "Bridge key (from the Stickerbox integration)" }), key),
+    el("label", { class: "ha-field" }, el("span", { text: "Reach the printer" }), how),
+    el("p", { class: "btn-row" },
+      el("button", { type: "submit", class: "btn", text: "Save" }),
+      el("button", { type: "button", class: "btn ghost", text: "Cancel", onclick: () => renderHomeAssistant() }))));
+  url.focus();
+}
+
 async function renderSettings() {
   renderPrinterInfo();
   renderAccess();
+  renderHomeAssistant();
   let s;
   try { s = await api("/api/settings"); } catch (e) { $("#size-list").replaceChildren(el("p", { class: "muted", text: e.message })); return; }
   renderPrinters(s);

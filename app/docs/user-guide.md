@@ -139,6 +139,21 @@ Each label size needs calibrating **once**:
 Crossed-out directions would be wider than the printhead. **Add size** adds a
 roll size (width × height as you read the label).
 
+### Home Assistant (shared)
+
+Stickerbox can reach the printer through Home Assistant's Bluetooth, so the
+printer only has to be near an ESPHome Bluetooth proxy. This card shows
+whether that is set up, by whom (the Home Assistant integration, or this
+page), which Home Assistant it uses and whether it works (the last error,
+or when it last connected). *Turn off* goes back to the server's own
+Bluetooth.
+
+The easy way to set it up is from Home Assistant: add the Stickerbox
+integration there and let it hand over its bridge key. *Set up by hand*
+takes Home Assistant's address and the bridge key the integration shows.
+The key lets Stickerbox reach label printers through Home Assistant and
+nothing else there; Stickerbox never shows it again once saved.
+
 ## Printing from the print dialog (deprecated)
 
 **Deprecated:** this still works, but it isn't needed any more — upload the

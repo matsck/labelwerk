@@ -1,0 +1,1131 @@
+From f08eee1fb858b1437eb087d9cb31729f7e030e34 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
+Date: Fri, 1 Jan 2027 18:53:13 +0000
+Subject: [PATCH] Home Assistant: bridge key and settings endpoint
+
+A Home Assistant access token gives full access to Home Assistant. The
+Stickerbox integration (0.2) now makes a bridge key instead: it opens the
+integration's printer bridge (/api/stickerbox/bridge) and nothing else.
+
+- supvan-proto: a credential starting with sbb_ is a bridge key: connect to
+  the bridge endpoint and log in with {"type":"auth","bridge_key":...};
+  anything else is an access token for Home Assistant's websocket API, as
+  before. Both URLs share one address check.
+- supvan-app: the Home Assistant settings can change at run time. They come
+  from SUPVAN_HA_URL plus a token (fixed) or from a root-only settings file
+  (supvan-printer-app.ha-bridge.json next to the printer registration),
+  written through GET/PUT/DELETE /ha-bridge on the local info port. That
+  endpoint answers only to the secret in
+  /etc/credstore/supvan-printer-app.config-key (Bearer, constant-time
+  compare), refuses browsers (Origin) and, like the rest of the port,
+  foreign host names; bodies up to 4 KB. Without the file it is off.
+  A new address or key applies at once (open links are dropped); a new
+  transport ("ha", or "both" = auto with Home Assistant last) restarts the
+  service (exit 75, systemd brings it back) once no print is running.
+  SUPVAN_TRANSPORT and SUPVAN_HA_URL still win over the file.
+- The status answer (never the key) says where the settings come from, who
+  made them, whether a bridge key or a token is used, and the last error or
+  success talking to Home Assistant, for Stickerbox's settings page.
+---
+ crates/supvan-app/src/device.rs      |  64 +++++--
+ crates/supvan-app/src/ha_link.rs     | 220 ++++++++++++++++++++--
+ crates/supvan-app/src/ha_settings.rs | 266 +++++++++++++++++++++++++++
+ crates/supvan-app/src/info.rs        |  64 ++++++-
+ crates/supvan-app/src/ipp_server.rs  |  15 +-
+ crates/supvan-app/src/job.rs         |   6 +
+ crates/supvan-app/src/main.rs        |   2 +
+ crates/supvan-discover/src/ha.rs     |  47 +++--
+ crates/supvan-proto/src/ha.rs        | 166 +++++++++++++++--
+ 9 files changed, 775 insertions(+), 75 deletions(-)
+ create mode 100644 crates/supvan-app/src/ha_settings.rs
+
+diff --git a/crates/supvan-app/src/device.rs b/crates/supvan-app/src/device.rs
+index f9225f5..77e78ac 100644
+--- a/crates/supvan-app/src/device.rs
++++ b/crates/supvan-app/src/device.rs
+@@ -119,12 +119,17 @@ async fn open_ha(addr: &str) -> Option<KsDevice> {
+     };
+     crate::ha_link::start_reaper(release_idle_ha_links);
+     let printer = cached_or_dial(&HA_CONNS, addr, async || {
+-        let p = Printer::open_ha(&cfg.url, &cfg.token, addr)
+-            .await
+-            .inspect_err(|e| {
+-                log::error!("device: link to {addr} through Home Assistant failed: {e}")
+-            })
+-            .ok();
++        let p = match Printer::open_ha(&cfg.url, &cfg.token, addr).await {
++            Ok(p) => {
++                crate::ha_link::note_ok();
++                Some(p)
++            }
++            Err(e) => {
++                log::error!("device: link to {addr} through Home Assistant failed: {e}");
++                crate::ha_link::note_error(&e.to_string());
++                None
++            }
++        };
+         let settle = crate::ha_link::settle();
+         if p.is_some() && !settle.is_zero() {
+             log::info!(
+@@ -147,6 +152,14 @@ async fn open_ha(addr: &str) -> Option<KsDevice> {
+     None
+ }
+ 
++/// Drop every cached link through Home Assistant (new address or key): the
++/// next use connects with the new settings. A link a print holds right now
++/// stays until that print is done.
++#[cfg(feature = "ha")]
++pub fn drop_ha_links() {
++    HA_CONNS.lock().unwrap().clear();
++}
++
+ /// Close links through Home Assistant that nothing has used for `idle`.
+ /// One still held (a print, a status check) counts as in use.
+ #[cfg(feature = "ha")]
+@@ -309,23 +322,46 @@ pub enum TransportPref {
+     Ha,
+ }
+ 
+-static TRANSPORT: LazyLock<TransportPref> = LazyLock::new(|| {
+-    let pref = crate::env::parsed("SUPVAN_TRANSPORT", "auto, ble or ha", |v| {
++/// `SUPVAN_TRANSPORT`, when it is set (and valid).
++pub fn transport_from_env() -> Option<TransportPref> {
++    let set = std::env::var("SUPVAN_TRANSPORT").is_ok_and(|v| !v.trim().is_empty());
++    if !set {
++        return None;
++    }
++    crate::env::parsed("SUPVAN_TRANSPORT", "auto, ble or ha", |v| {
+         match v.to_ascii_lowercase().as_str() {
+-            "" | "auto" => Some(TransportPref::Auto),
++            "auto" => Some(TransportPref::Auto),
+             "ble" => Some(TransportPref::Ble),
+             "ha" => Some(TransportPref::Ha),
+             _ => None,
+         }
+     })
+-    .unwrap_or(TransportPref::Auto);
++}
++
++static TRANSPORT: LazyLock<TransportPref> = LazyLock::new(|| {
++    // SUPVAN_TRANSPORT wins; else the bridge settings from Stickerbox's
++    // settings page or the integration ("ha" = Home Assistant only, "both" =
++    // this machine first).
++    let (pref, from) = match transport_from_env() {
++        Some(p) => (p, "SUPVAN_TRANSPORT"),
++        None => {
++            #[cfg(feature = "ha")]
++            let file = crate::ha_link::file_transport();
++            #[cfg(not(feature = "ha"))]
++            let file: Option<String> = None;
++            match file.as_deref() {
++                Some("ha") => (TransportPref::Ha, "the bridge settings"),
++                _ => (TransportPref::Auto, "default"),
++            }
++        }
++    };
+     match pref {
+         TransportPref::Ble => {
+-            log::info!("device: SUPVAN_TRANSPORT=ble - printers are reached over BLE only")
++            log::info!("device: {from}: printers are reached over BLE only")
++        }
++        TransportPref::Ha => {
++            log::info!("device: {from}: printers are reached through Home Assistant only")
+         }
+-        TransportPref::Ha => log::info!(
+-            "device: SUPVAN_TRANSPORT=ha - printers are reached through Home Assistant only"
+-        ),
+         TransportPref::Auto => {}
+     }
+     pref
+diff --git a/crates/supvan-app/src/ha_link.rs b/crates/supvan-app/src/ha_link.rs
+index 461b6c1..62bf8bb 100644
+--- a/crates/supvan-app/src/ha_link.rs
++++ b/crates/supvan-app/src/ha_link.rs
+@@ -11,13 +11,30 @@
+ //! between, instead of a reconnect (and a beep) every 30 s.
+ 
+ use std::collections::HashMap;
+-use std::sync::{LazyLock, Mutex, OnceLock};
++use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
+ use std::time::{Duration, Instant};
+ 
+ /// Where Home Assistant is and how to log in.
++#[derive(Clone, Debug)]
+ pub struct HaConfig {
+     pub url: String,
++    /// A bridge key (`sbb_…`, from the Stickerbox integration: the printer
++    /// bridge only) or a Home Assistant access token (older setups).
+     pub token: String,
++    pub source: Source,
++    /// Who made the settings: "integration", "settings" (Stickerbox's
++    /// settings page) or "env".
++    pub set_by: String,
++}
++
++/// Where the settings come from.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Source {
++    /// `SUPVAN_HA_URL` and a token file: fixed, the settings page can't
++    /// change them.
++    Env,
++    /// The bridge settings file, written through the settings endpoint.
++    File,
+ }
+ 
+ /// Where the token is looked for when `SUPVAN_HA_TOKEN` is unset: a systemd
+@@ -44,6 +61,15 @@ fn read_token_file(path: &std::path::Path) -> Option<String> {
+     (!t.is_empty()).then_some(t)
+ }
+ 
++fn credential_file(name: &str) -> Option<String> {
++    let mut paths = Vec::new();
++    if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
++        paths.push(std::path::Path::new(&dir).join(name));
++    }
++    paths.push(std::path::Path::new(CREDSTORE).join(name));
++    paths.iter().find_map(|p| read_token_file(p))
++}
++
+ fn load_token() -> Option<String> {
+     if let Ok(t) = std::env::var("SUPVAN_HA_TOKEN") {
+         let t = t.trim().to_string();
+@@ -51,23 +77,14 @@ fn load_token() -> Option<String> {
+             return Some(t);
+         }
+     }
+-    let mut paths = Vec::new();
+-    if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
+-        paths.push(std::path::Path::new(&dir).join(TOKEN_NAME));
+-    }
+-    paths.push(std::path::Path::new(CREDSTORE).join(TOKEN_NAME));
+-    paths.iter().find_map(|p| read_token_file(p))
++    credential_file(TOKEN_NAME)
+ }
+ 
+-static CONFIG: LazyLock<Option<HaConfig>> = LazyLock::new(|| {
++fn from_env() -> Option<HaConfig> {
+     let url = std::env::var("SUPVAN_HA_URL").ok()?.trim().to_string();
+     if url.is_empty() {
+         return None;
+     }
+-    if let Err(e) = supvan_proto::ha::websocket_url(&url) {
+-        log::warn!("SUPVAN_HA_URL: {e}; printers through Home Assistant are off");
+-        return None;
+-    }
+     let Some(token) = load_token() else {
+         log::warn!(
+             "SUPVAN_HA_URL is set but there is no access token: put it in \
+@@ -75,13 +92,184 @@ static CONFIG: LazyLock<Option<HaConfig>> = LazyLock::new(|| {
+         );
+         return None;
+     };
+-    log::info!("ha: printers can be reached through Home Assistant at {url}");
+-    Some(HaConfig { url, token })
++    let check = if supvan_proto::ha::is_bridge_key(&token) {
++        supvan_proto::ha::bridge_url(&url)
++    } else {
++        supvan_proto::ha::websocket_url(&url)
++    };
++    if let Err(e) = check {
++        log::warn!("SUPVAN_HA_URL: {e}; printers through Home Assistant are off");
++        return None;
++    }
++    Some(HaConfig {
++        url,
++        token,
++        source: Source::Env,
++        set_by: "env".into(),
++    })
++}
++
++/// The bridge settings, as stored in [`bridge_file`] (root only).
++#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
++pub struct BridgeSettings {
++    pub url: String,
++    pub key: String,
++    /// "ha": through Home Assistant only; "both": this machine's USB and
++    /// Bluetooth first, then Home Assistant.
++    pub transport: String,
++    pub set_by: String,
++}
++
++impl BridgeSettings {
++    /// Check settings that came from outside (the endpoint, the file).
++    pub fn validate(&self) -> Result<(), String> {
++        supvan_proto::ha::bridge_url(&self.url).map_err(|e| e.to_string())?;
++        if !supvan_proto::ha::valid_bridge_key(&self.key) {
++            return Err("the bridge key is malformed (it starts with sbb_)".into());
++        }
++        if !matches!(self.transport.as_str(), "ha" | "both") {
++            return Err("transport must be \"ha\" or \"both\"".into());
++        }
++        if !matches!(self.set_by.as_str(), "integration" | "settings") {
++            return Err("set_by must be \"integration\" or \"settings\"".into());
++        }
++        Ok(())
++    }
++}
++
++/// Where the bridge settings live: next to supvan-cups' printer registration.
++pub fn bridge_file() -> std::path::PathBuf {
++    if let Ok(p) = std::env::var("SUPVAN_HA_BRIDGE_FILE") {
++        return p.into();
++    }
++    let state = ipp_printer_app::default_state_path("supvan-printer-app");
++    state.with_file_name("supvan-printer-app.ha-bridge.json")
++}
++
++/// Largest settings file (or request body) accepted.
++pub const MAX_SETTINGS: u64 = 4096;
++
++pub fn read_bridge_file() -> Option<BridgeSettings> {
++    use std::io::Read;
++    let path = bridge_file();
++    let file = std::fs::File::open(&path).ok()?;
++    let mut s = String::new();
++    file.take(MAX_SETTINGS + 1).read_to_string(&mut s).ok()?;
++    let parsed = (s.len() as u64 <= MAX_SETTINGS)
++        .then(|| serde_json::from_str::<BridgeSettings>(&s).ok())
++        .flatten();
++    match parsed {
++        Some(b) if b.validate().is_ok() => Some(b),
++        _ => {
++            log::warn!("{}: not valid bridge settings, ignored", path.display());
++            None
++        }
++    }
++}
++
++/// Write the settings file atomically, readable by root only.
++pub fn write_bridge_file(b: &BridgeSettings) -> std::io::Result<()> {
++    use std::io::Write;
++    use std::os::unix::fs::OpenOptionsExt;
++    let path = bridge_file();
++    let tmp = path.with_extension("json.tmp");
++    {
++        let mut f = std::fs::OpenOptions::new()
++            .write(true)
++            .create(true)
++            .truncate(true)
++            .mode(0o600)
++            .open(&tmp)?;
++        f.write_all(
++            serde_json::to_string_pretty(b)
++                .map_err(std::io::Error::other)?
++                .as_bytes(),
++        )?;
++        f.sync_all()?;
++    }
++    std::fs::rename(&tmp, &path)
++}
++
++pub fn remove_bridge_file() -> std::io::Result<()> {
++    match std::fs::remove_file(bridge_file()) {
++        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
++        _ => Ok(()),
++    }
++}
++
++fn from_file(b: &BridgeSettings) -> HaConfig {
++    HaConfig {
++        url: b.url.clone(),
++        token: b.key.clone(),
++        source: Source::File,
++        set_by: b.set_by.clone(),
++    }
++}
++
++static CONFIG: LazyLock<RwLock<Option<HaConfig>>> = LazyLock::new(|| {
++    let cfg = from_env().or_else(|| read_bridge_file().as_ref().map(from_file));
++    if let Some(c) = &cfg {
++        let how = if supvan_proto::ha::is_bridge_key(&c.token) {
++            "bridge key"
++        } else {
++            "access token (replaced by the integration's bridge key)"
++        };
++        log::info!(
++            "ha: printers can be reached through Home Assistant at {} ({how}, set by {})",
++            c.url,
++            c.set_by
++        );
++    }
++    RwLock::new(cfg)
+ });
+ 
+ /// The Home Assistant settings, if complete.
+-pub fn config() -> Option<&'static HaConfig> {
+-    CONFIG.as_ref()
++pub fn config() -> Option<HaConfig> {
++    CONFIG.read().map(|c| c.clone()).unwrap_or(None)
++}
++
++/// Replace the settings while running (the settings endpoint).
++pub fn set_config(cfg: Option<HaConfig>) {
++    if let Ok(mut c) = CONFIG.write() {
++        *c = cfg;
++    }
++}
++
++/// The transport the bridge file asks for, used when `SUPVAN_TRANSPORT` is
++/// unset: "ha" or "both" (= auto, Home Assistant last).
++pub fn file_transport() -> Option<String> {
++    if from_env().is_some() {
++        return None;
++    }
++    read_bridge_file().map(|b| b.transport)
++}
++
++/// The last thing that went wrong talking to Home Assistant, and when
++/// something last worked, for the settings page.
++static LAST: LazyLock<Mutex<(Option<String>, Option<u64>)>> = LazyLock::new(Default::default);
++
++fn unix_now() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0)
++}
++
++pub fn note_error(e: &str) {
++    if let Ok(mut l) = LAST.lock() {
++        l.0 = Some(e.chars().take(300).collect());
++    }
++}
++
++pub fn note_ok() {
++    if let Ok(mut l) = LAST.lock() {
++        l.0 = None;
++        l.1 = Some(unix_now());
++    }
++}
++
++pub fn last_status() -> (Option<String>, Option<u64>) {
++    LAST.lock().map(|l| l.clone()).unwrap_or_default()
+ }
+ 
+ const DEFAULT_IDLE: Duration = Duration::from_secs(60);
+diff --git a/crates/supvan-app/src/ha_settings.rs b/crates/supvan-app/src/ha_settings.rs
+new file mode 100644
+index 0000000..4f3d6e9
+--- /dev/null
++++ b/crates/supvan-app/src/ha_settings.rs
+@@ -0,0 +1,266 @@
++//! The Home Assistant bridge settings endpoint: `GET`/`PUT`/`DELETE
++//! /ha-bridge` on the local info port (127.0.0.1:8632).
++//!
++//! Stickerbox's web app runs without root and can't write supvan-cups'
++//! settings; it changes the bridge (Home Assistant address, bridge key, how
++//! printers are reached) here instead. Only with the secret the installer
++//! made (`/etc/credstore/supvan-printer-app.config-key`, handed to Stickerbox
++//! as a systemd credential): without that file the endpoint is off. Requests
++//! from browsers (an `Origin` header) are refused, and the info port itself
++//! answers only loopback host names.
++//!
++//! A change of the transport ("ha" / "both") restarts supvan-cups, once no
++//! print is running: printers are discovered at start. A new address or key
++//! applies at once (open links are dropped and reconnect with it).
++
++use crate::ha_link::{self, BridgeSettings, Source};
++use serde_json::json;
++use std::sync::LazyLock;
++use std::time::Duration;
++
++const SECRET_NAME: &str = "supvan-printer-app.config-key";
++/// Exit code that makes systemd start supvan-cups again (Restart=on-failure).
++const RESTART_CODE: i32 = 75;
++
++/// The shared secret, if the installer made one (at least 32 characters).
++fn secret() -> Option<&'static str> {
++    static SECRET: LazyLock<Option<String>> = LazyLock::new(|| {
++        let s = match std::env::var("SUPVAN_CONFIG_KEY_FILE") {
++            Ok(p) => std::fs::read_to_string(p)
++                .ok()
++                .map(|s| s.trim().to_string()),
++            Err(_) => {
++                let mut paths = Vec::new();
++                if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
++                    paths.push(std::path::Path::new(&dir).join(SECRET_NAME));
++                }
++                paths.push(std::path::Path::new("/etc/credstore").join(SECRET_NAME));
++                paths
++                    .iter()
++                    .find_map(|p| std::fs::read_to_string(p).ok())
++                    .map(|s| s.trim().to_string())
++            }
++        };
++        s.filter(|s| s.len() >= 32 && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
++    });
++    SECRET.as_deref()
++}
++
++/// Constant-time comparison (the length is not secret).
++fn same(a: &[u8], b: &[u8]) -> bool {
++    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
++}
++
++fn authorized(authorization: Option<&str>) -> bool {
++    let (Some(secret), Some(given)) = (secret(), authorization) else {
++        return false;
++    };
++    given
++        .strip_prefix("Bearer ")
++        .is_some_and(|t| same(t.trim().as_bytes(), secret.as_bytes()))
++}
++
++fn transport_name(t: crate::device::TransportPref) -> &'static str {
++    use crate::device::TransportPref::*;
++    match t {
++        Auto => "auto",
++        Ble => "ble",
++        Ha => "ha",
++    }
++}
++
++/// What the running process would use with these settings.
++fn wanted_transport(settings: Option<&BridgeSettings>) -> crate::device::TransportPref {
++    use crate::device::TransportPref;
++    if let Some(t) = crate::device::transport_from_env() {
++        return t;
++    }
++    match settings.map(|b| b.transport.as_str()) {
++        Some("ha") => TransportPref::Ha,
++        _ => TransportPref::Auto,
++    }
++}
++
++/// Restart supvan-cups (systemd brings it back) once no print is running.
++fn restart_when_idle() {
++    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
++        return;
++    }
++    tokio::spawn(async {
++        // Let the answer go out first.
++        tokio::time::sleep(Duration::from_secs(1)).await;
++        while crate::job::any_running() {
++            tokio::time::sleep(Duration::from_secs(2)).await;
++        }
++        log::info!("ha: restarting to apply the new way of reaching printers");
++        std::process::exit(RESTART_CODE);
++    });
++}
++
++fn status() -> serde_json::Value {
++    let cfg = ha_link::config();
++    let file = ha_link::read_bridge_file();
++    let (last_error, last_ok) = ha_link::last_status();
++    let running = crate::device::transport();
++    json!({
++        "configured": cfg.is_some(),
++        "source": cfg.as_ref().map(|c| match c.source { Source::Env => "env", Source::File => "settings" }),
++        "url": cfg.as_ref().map(|c| c.url.clone()),
++        "uses_bridge_key": cfg.as_ref().map(|c| supvan_proto::ha::is_bridge_key(&c.token)),
++        "set_by": cfg.as_ref().map(|c| c.set_by.clone()),
++        "transport": file.as_ref().map(|b| b.transport.clone()),
++        "running_transport": transport_name(running),
++        "restart_pending": transport_name(wanted_transport(file.as_ref())) != transport_name(running),
++        "last_error": last_error,
++        "last_ok": last_ok,
++        "endpoint": "on",
++    })
++}
++
++/// Answer one request: (HTTP status line, JSON body).
++pub fn handle(
++    method: &str,
++    authorization: Option<&str>,
++    origin: Option<&str>,
++    body: &[u8],
++) -> (&'static str, String) {
++    let err = |status: &'static str, msg: &str| (status, json!({ "error": msg }).to_string());
++    if origin.is_some() {
++        return err("403 Forbidden", "not from a browser");
++    }
++    if secret().is_none() {
++        return err(
++            "403 Forbidden",
++            "the settings endpoint is off (no /etc/credstore/supvan-printer-app.config-key)",
++        );
++    }
++    if !authorized(authorization) {
++        return err("401 Unauthorized", "wrong or missing key");
++    }
++    let env_fixed = ha_link::config().is_some_and(|c| c.source == Source::Env);
++    match method {
++        "GET" => ("200 OK", status().to_string()),
++        "PUT" if env_fixed => err(
++            "409 Conflict",
++            "set in /etc/default/supvan-printer-app (SUPVAN_HA_URL); remove it there first",
++        ),
++        "PUT" => {
++            if body.len() as u64 > ha_link::MAX_SETTINGS {
++                return err("413 Payload Too Large", "too large");
++            }
++            let Ok(new) = serde_json::from_slice::<BridgeSettings>(body) else {
++                return err("400 Bad Request", "expected {url, key, transport, set_by}");
++            };
++            if let Err(e) = new.validate() {
++                return err("400 Bad Request", &e);
++            }
++            if let Err(e) = ha_link::write_bridge_file(&new) {
++                log::error!("ha: saving the bridge settings failed: {e}");
++                return err("500 Internal Server Error", "saving failed");
++            }
++            ha_link::set_config(Some(ha_link::HaConfig {
++                url: new.url.clone(),
++                token: new.key.clone(),
++                source: Source::File,
++                set_by: new.set_by.clone(),
++            }));
++            crate::device::drop_ha_links();
++            let restart = transport_name(wanted_transport(Some(&new)))
++                != transport_name(crate::device::transport());
++            log::info!(
++                "ha: bridge settings changed by {} (Home Assistant at {}, transport {}){}",
++                new.set_by,
++                new.url,
++                new.transport,
++                if restart {
++                    "; restarting once idle"
++                } else {
++                    ""
++                }
++            );
++            if restart {
++                restart_when_idle();
++            }
++            (
++                "200 OK",
++                json!({ "ok": true, "restart": restart }).to_string(),
++            )
++        }
++        "DELETE" if env_fixed => err(
++            "409 Conflict",
++            "set in /etc/default/supvan-printer-app (SUPVAN_HA_URL); remove it there first",
++        ),
++        "DELETE" => {
++            if let Err(e) = ha_link::remove_bridge_file() {
++                log::error!("ha: removing the bridge settings failed: {e}");
++                return err("500 Internal Server Error", "removing failed");
++            }
++            ha_link::set_config(None);
++            crate::device::drop_ha_links();
++            let restart = transport_name(wanted_transport(None))
++                != transport_name(crate::device::transport());
++            log::info!(
++                "ha: bridge settings removed{}",
++                if restart {
++                    "; restarting once idle"
++                } else {
++                    ""
++                }
++            );
++            if restart {
++                restart_when_idle();
++            }
++            (
++                "200 OK",
++                json!({ "ok": true, "restart": restart }).to_string(),
++            )
++        }
++        _ => err("405 Method Not Allowed", "GET, PUT or DELETE"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn constant_time_compare() {
++        assert!(same(b"abc", b"abc"));
++        assert!(!same(b"abc", b"abd"));
++        assert!(!same(b"abc", b"abcd"));
++        assert!(!same(b"", b"a"));
++    }
++
++    #[test]
++    fn settings_are_checked() {
++        let ok = BridgeSettings {
++            url: "http://homeassistant.local:8123".into(),
++            key: format!("sbb_{}", "k".repeat(43)),
++            transport: "ha".into(),
++            set_by: "integration".into(),
++        };
++        assert!(ok.validate().is_ok());
++        let mut bad = ok.clone();
++        bad.url = "http://<home-assistant-ip>:8123".into();
++        assert!(bad.validate().is_err());
++        let mut bad = ok.clone();
++        bad.key = "eyJ-a-token".into();
++        assert!(bad.validate().is_err());
++        let mut bad = ok.clone();
++        bad.transport = "ble".into();
++        assert!(bad.validate().is_err());
++        let mut bad = ok;
++        bad.set_by = "someone".into();
++        assert!(bad.validate().is_err());
++    }
++
++    #[test]
++    fn browsers_and_missing_keys_are_refused() {
++        // No secret file in the test environment: off, whatever is sent.
++        let (status, _) = handle("GET", Some("Bearer x"), None, b"");
++        assert!(status.starts_with("403") || status.starts_with("401"));
++        let (status, _) = handle("GET", None, Some("http://evil.example"), b"");
++        assert!(status.starts_with("403"));
++    }
++}
+diff --git a/crates/supvan-app/src/info.rs b/crates/supvan-app/src/info.rs
+index 769252d..ea2d394 100644
+--- a/crates/supvan-app/src/info.rs
++++ b/crates/supvan-app/src/info.rs
+@@ -230,6 +230,9 @@ pub fn spawn_server(port: u16) {
+     });
+ }
+ 
++/// Largest request body accepted (bridge settings).
++const BODY_MAX: usize = 4096;
++
+ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+     let mut buf = [0u8; 2048];
+     let mut len = 0;
+@@ -253,12 +256,71 @@ async fn answer(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+     {
+         return Ok(());
+     }
+-    let head = String::from_utf8_lossy(&buf[..len]);
++    let head_end = buf[..len]
++        .windows(4)
++        .position(|w| w == b"\r\n\r\n")
++        .map(|p| p + 4)
++        .unwrap_or(len);
++    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+     let line = head.lines().next().unwrap_or("");
++    let header = |name: &str| {
++        head.lines().skip(1).find_map(|l| {
++            let (k, v) = l.split_once(':')?;
++            k.trim()
++                .eq_ignore_ascii_case(name)
++                .then(|| v.trim().to_string())
++        })
++    };
+     let (status, body) = if !host_is_local(&head) {
+         // A web page in a browser on this machine could reach 127.0.0.1
+         // under its own (rebound) domain name: only loopback names answer.
+         ("403 Forbidden", "{\"error\":\"forbidden\"}".to_string())
++    } else if line.split_whitespace().nth(1) == Some("/ha-bridge") {
++        // Bridge settings (crate::ha_settings): a small JSON body follows.
++        let want = header("content-length")
++            .and_then(|v| v.parse::<usize>().ok())
++            .unwrap_or(0);
++        if want > BODY_MAX {
++            (
++                "413 Payload Too Large",
++                "{\"error\":\"too large\"}".to_string(),
++            )
++        } else {
++            let mut body = buf[head_end..len].to_vec();
++            let read_body = async {
++                let mut chunk = [0u8; 1024];
++                while body.len() < want {
++                    let n = sock.read(&mut chunk).await?;
++                    if n == 0 {
++                        break;
++                    }
++                    body.extend_from_slice(&chunk[..n]);
++                }
++                Ok::<(), std::io::Error>(())
++            };
++            if tokio::time::timeout(Duration::from_secs(2), read_body)
++                .await
++                .is_err()
++                || body.len() < want
++            {
++                return Ok(());
++            }
++            body.truncate(want);
++            #[cfg(feature = "ha")]
++            {
++                let method = line.split_whitespace().next().unwrap_or("");
++                crate::ha_settings::handle(
++                    method,
++                    header("authorization").as_deref(),
++                    header("origin").as_deref(),
++                    &body,
++                )
++            }
++            #[cfg(not(feature = "ha"))]
++            {
++                ("404 Not Found", "{\"error\":\"not found\"}".to_string())
++            }
++        }
+     } else {
+         match route(line) {
+             Some(json) => ("200 OK", json),
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index b6ab165..ba18858 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -129,11 +129,16 @@ async fn ha_candidates(ha_only: bool) -> Vec<(String, String)> {
+         }
+         return Vec::new();
+     };
+-    supvan_discover::ha::list_candidates(&cfg.url, &cfg.token)
+-        .await
+-        .into_iter()
+-        .map(|c| (c.address, c.name))
+-        .collect()
++    match supvan_discover::ha::list_candidates_checked(&cfg.url, &cfg.token).await {
++        Ok(list) => {
++            crate::ha_link::note_ok();
++            list.into_iter().map(|c| (c.address, c.name)).collect()
++        }
++        Err(e) => {
++            crate::ha_link::note_error(&e);
++            Vec::new()
++        }
++    }
+ }
+ 
+ #[cfg(not(feature = "ha"))]
+diff --git a/crates/supvan-app/src/job.rs b/crates/supvan-app/src/job.rs
+index 54200a9..3d5d459 100644
+--- a/crates/supvan-app/src/job.rs
++++ b/crates/supvan-app/src/job.rs
+@@ -219,6 +219,12 @@ static RUNNING: LazyLock<
+     std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+ > = LazyLock::new(Default::default);
+ 
++/// Whether a job is being printed right now.
++#[cfg(feature = "ha")]
++pub fn any_running() -> bool {
++    RUNNING.lock().map(|m| !m.is_empty()).unwrap_or(false)
++}
++
+ fn is_excluded(job: Option<u32>, label: usize) -> bool {
+     let Some(job) = job else { return false };
+     EXCLUDED
+diff --git a/crates/supvan-app/src/main.rs b/crates/supvan-app/src/main.rs
+index 73b4fe6..0e3e182 100644
+--- a/crates/supvan-app/src/main.rs
++++ b/crates/supvan-app/src/main.rs
+@@ -15,6 +15,8 @@ mod env;
+ mod guard;
+ #[cfg(feature = "ha")]
+ mod ha_link;
++#[cfg(feature = "ha")]
++mod ha_settings;
+ mod info;
+ mod ipp_job;
+ mod ipp_server;
+diff --git a/crates/supvan-discover/src/ha.rs b/crates/supvan-discover/src/ha.rs
+index 0ab52d3..80b6077 100644
+--- a/crates/supvan-discover/src/ha.rs
++++ b/crates/supvan-discover/src/ha.rs
+@@ -15,26 +15,33 @@ pub struct HaCandidate {
+ /// Ask Home Assistant at `base` for the Supvan printers it sees. Errors are
+ /// logged and give an empty list, like the other scans.
+ pub async fn list_candidates(base: &str, token: &str) -> Vec<HaCandidate> {
++    list_candidates_checked(base, token)
++        .await
++        .unwrap_or_default()
++}
++
++/// Like [`list_candidates`], but says what went wrong.
++pub async fn list_candidates_checked(base: &str, token: &str) -> Result<Vec<HaCandidate>, String> {
+     let prefixes = models::bt_name_prefixes();
+-    match supvan_proto::ha::list_printers(base, token, &[models::SUPVAN_OUI], &prefixes).await {
+-        Ok(list) => list
+-            .into_iter()
+-            .filter(|p| models::is_matching_bt_device(&p.address, &p.name))
+-            .inspect(|p| {
+-                log::info!(
+-                    "ha discover: found {} ({}) through Home Assistant",
+-                    p.name,
+-                    p.address
+-                )
+-            })
+-            .map(|p| HaCandidate {
+-                address: p.address,
+-                name: p.name,
+-            })
+-            .collect(),
+-        Err(e) => {
++    let list = supvan_proto::ha::list_printers(base, token, &[models::SUPVAN_OUI], &prefixes)
++        .await
++        .map_err(|e| {
+             log::warn!("ha discover: {e}");
+-            Vec::new()
+-        }
+-    }
++            e.to_string()
++        })?;
++    Ok(list
++        .into_iter()
++        .filter(|p| models::is_matching_bt_device(&p.address, &p.name))
++        .inspect(|p| {
++            log::info!(
++                "ha discover: found {} ({}) through Home Assistant",
++                p.name,
++                p.address
++            )
++        })
++        .map(|p| HaCandidate {
++            address: p.address,
++            name: p.name,
++        })
++        .collect())
+ }
+diff --git a/crates/supvan-proto/src/ha.rs b/crates/supvan-proto/src/ha.rs
+index dacbe09..725b218 100644
+--- a/crates/supvan-proto/src/ha.rs
++++ b/crates/supvan-proto/src/ha.rs
+@@ -79,6 +79,50 @@ pub fn known_services() -> Vec<(String, String, String)> {
+ /// (or the app's internal network). `https` is refused with a clear message
+ /// rather than failing obscurely.
+ pub fn websocket_url(base: &str) -> Result<String> {
++    let rest = checked_base(base)?;
++    let host = rest.split('/').next().unwrap_or("");
++    let url = if rest.ends_with("/websocket") {
++        format!("ws://{rest}")
++    } else if host == "supervisor" {
++        format!("ws://{rest}/websocket")
++    } else {
++        format!("ws://{rest}/api/websocket")
++    };
++    Ok(url)
++}
++
++/// Bridge keys (made by the Stickerbox integration) start with this; any
++/// other credential is a Home Assistant access token.
++pub const BRIDGE_KEY_PREFIX: &str = "sbb_";
++
++/// Whether `credential` is a bridge key rather than an access token.
++pub fn is_bridge_key(credential: &str) -> bool {
++    credential.starts_with(BRIDGE_KEY_PREFIX)
++}
++
++/// A well-formed bridge key: the prefix and 30 to 100 URL-safe characters.
++pub fn valid_bridge_key(key: &str) -> bool {
++    key.strip_prefix(BRIDGE_KEY_PREFIX).is_some_and(|k| {
++        (30..=100).contains(&k.len())
++            && k.bytes()
++                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
++    })
++}
++
++/// The bridge's own endpoint, used with a bridge key: it gives access to the
++/// printer bridge and nothing else in Home Assistant.
++/// `http://homeassistant.local:8123` → `ws://homeassistant.local:8123/api/stickerbox/bridge`.
++pub fn bridge_url(base: &str) -> Result<String> {
++    let rest = checked_base(base)?;
++    let rest = rest
++        .strip_suffix("/api/websocket")
++        .unwrap_or(rest.as_str())
++        .to_string();
++    Ok(format!("ws://{rest}/api/stickerbox/bridge"))
++}
++
++/// The part after the scheme of a Home Assistant address, checked.
++fn checked_base(base: &str) -> Result<String> {
+     let base = base.trim().trim_end_matches('/');
+     let bad = |why: &str| Error::InvalidParam(format!("Home Assistant address {base:?}: {why}"));
+     let rest = if let Some(r) = base.strip_prefix("http://") {
+@@ -103,6 +147,7 @@ pub fn websocket_url(base: &str) -> Result<String> {
+         ));
+     }
+     if !host_ok
++        || base.len() > 200
+         || rest.chars().any(|c| {
+             c.is_whitespace()
+                 || c.is_control()
+@@ -114,14 +159,7 @@ pub fn websocket_url(base: &str) -> Result<String> {
+     {
+         return Err(bad("not a valid address"));
+     }
+-    let url = if rest.ends_with("/websocket") {
+-        format!("ws://{rest}")
+-    } else if host == "supervisor" {
+-        format!("ws://{rest}/websocket")
+-    } else {
+-        format!("ws://{rest}/api/websocket")
+-    };
+-    Ok(url)
++    Ok(rest.to_string())
+ }
+ 
+ /// Lowercase hex.
+@@ -285,9 +323,20 @@ mod imp {
+     }
+ 
+     impl HaClient {
+-        /// Connect to `base` (see [`websocket_url`]) and log in with `token`.
+-        pub async fn connect(base: &str, token: &str) -> Result<Self> {
+-            let url = websocket_url(base)?;
++        /// Connect to `base` and log in with `credential`: a bridge key
++        /// ([`bridge_url`], the bridge and nothing else) or a Home Assistant
++        /// access token ([`websocket_url`], Home Assistant's own API).
++        pub async fn connect(base: &str, credential: &str) -> Result<Self> {
++            let bridge = is_bridge_key(credential);
++            let url = if bridge {
++                if !valid_bridge_key(credential) {
++                    return Err(Error::InvalidParam("the bridge key is malformed".into()));
++                }
++                bridge_url(base)?
++            } else {
++                websocket_url(base)?
++            };
++            let token = credential;
+             if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                 return Err(Error::InvalidParam(
+                     "Home Assistant access token is empty or malformed".into(),
+@@ -302,7 +351,16 @@ mod imp {
+             )
+             .await
+             .map_err(|_| Error::Timeout("Home Assistant to answer"))?
+-            .map_err(|e| ha_err(format!("cannot reach Home Assistant at {url}: {e}")))?;
++            .map_err(|e| {
++                let e = e.to_string();
++                if bridge && e.contains("404") {
++                    ha_err(
++                        "Home Assistant has no printer bridge: is the Stickerbox integration (0.2 or newer) set up?",
++                    )
++                } else {
++                    ha_err(format!("cannot reach Home Assistant at {url}: {e}"))
++                }
++            })?;
+             let (mut sink, mut stream) = ws.split();
+ 
+             // auth_required → auth → auth_ok
+@@ -311,13 +369,22 @@ mod imp {
+                 if hello.get("type").and_then(Value::as_str) != Some("auth_required") {
+                     return Err(ha_err("that address doesn't answer like Home Assistant"));
+                 }
+-                let auth = json!({"type": "auth", "access_token": token}).to_string();
++                let auth = if bridge {
++                    json!({"type": "auth", "bridge_key": token})
++                } else {
++                    json!({"type": "auth", "access_token": token})
++                }
++                .to_string();
+                 sink.send(Message::Text(auth.into()))
+                     .await
+                     .map_err(|e| ha_err(format!("sending the login failed: {e}")))?;
+                 let answer = next_json(&mut stream).await?;
+                 match answer.get("type").and_then(Value::as_str) {
+                     Some("auth_ok") => Ok(()),
++                    Some("auth_invalid") if bridge => Err(ha_err(
++                        "Home Assistant refused the bridge key (set up the Stickerbox integration again, \
++                         or paste its current key in Stickerbox's settings)",
++                    )),
+                     Some("auth_invalid") => Err(ha_err(
+                         "Home Assistant refused the access token (made in your Home Assistant profile, Security tab)",
+                     )),
+@@ -766,6 +833,22 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn bridge_keys() {
++        let good = format!("sbb_{}", "aB3-_".repeat(8));
++        assert!(is_bridge_key(&good) && valid_bridge_key(&good));
++        assert!(!is_bridge_key("eyJhbGciOi.token"));
++        for bad in [
++            "sbb_short".to_string(),
++            format!("sbb_{}", "a".repeat(101)),
++            format!("sbb_{}!", "a".repeat(40)),
++            format!("sbb_{} ", "a".repeat(40)),
++            format!("SBB_{}", "a".repeat(40)),
++        ] {
++            assert!(!valid_bridge_key(&bad), "{bad:?}");
++        }
++    }
++
+     #[test]
+     fn hex_round_trip_and_limits() {
+         assert_eq!(to_hex(&[0x7e, 0x5a, 0x00, 0xff]), "7e5a00ff");
+@@ -884,12 +967,26 @@ mod fake_ha {
+         Some(r)
+     }
+ 
+-    /// Serve one websocket client; returns the messages it sent.
++    const GOOD_KEY: &str = "sbb_0123456789abcdefghijklmnopqrstuvwxyzABCD";
++
++    /// Serve one websocket client; returns the messages it sent, the path it
++    /// asked for first.
+     async fn serve(listener: TcpListener, mode: Mode) -> Vec<Value> {
+         let (tcp, _) = listener.accept().await.unwrap();
+-        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
++        let path = Arc::new(Mutex::new(String::new()));
++        let seen_path = path.clone();
++        #[allow(clippy::result_large_err)] // tungstenite's callback signature
++        let ws = tokio_tungstenite::accept_hdr_async(
++            tcp,
++            move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
++                *seen_path.lock().unwrap() = req.uri().path().to_string();
++                Ok(resp)
++            },
++        )
++        .await
++        .unwrap();
+         let (mut tx, mut rx) = ws.split();
+-        let mut seen = Vec::new();
++        let mut seen = vec![json!({"path": *path.lock().unwrap()})];
+         let send = |v: Value| Message::Text(v.to_string().into());
+         tx.send(send(
+             json!({"type": "auth_required", "ha_version": "2026.12.0"}),
+@@ -903,7 +1000,7 @@ mod fake_ha {
+             let id = v["id"].clone();
+             match v["type"].as_str().unwrap_or("") {
+                 "auth" => {
+-                    let ok = v["access_token"] == "good";
++                    let ok = v["access_token"] == "good" || v["bridge_key"] == GOOD_KEY;
+                     tx.send(send(
+                         json!({"type": if ok {"auth_ok"} else {"auth_invalid"}}),
+                     ))
+@@ -993,8 +1090,39 @@ mod fake_ha {
+             }]
+         );
+         let seen = server.await.unwrap();
+-        assert_eq!(seen[1]["type"], "stickerbox/printers");
+-        assert_eq!(seen[1]["ouis"], json!(["A4:93:40"]));
++        assert_eq!(seen[0]["path"], "/api/websocket");
++        assert_eq!(seen[2]["type"], "stickerbox/printers");
++        assert_eq!(seen[2]["ouis"], json!(["A4:93:40"]));
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_bridge_key_uses_the_bridge_endpoint() {
++        let (base, server) = start(Mode::Printer).await;
++        let printer = Printer::open_ha(&base, GOOD_KEY, "A4:93:40:8B:97:E1")
++            .await
++            .unwrap();
++        assert!(printer.check_device().await.unwrap());
++        drop(printer);
++        let seen = server.await.unwrap();
++        assert_eq!(seen[0]["path"], "/api/stickerbox/bridge");
++        assert_eq!(seen[1]["bridge_key"], GOOD_KEY);
++        assert!(
++            seen[1].get("access_token").is_none(),
++            "a key never goes out as a token"
++        );
++
++        let (base, _server) = start(Mode::Printer).await;
++        let wrong = format!("sbb_{}", "z".repeat(40));
++        let err = list_printers(&base, &wrong, &[], &[])
++            .await
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("refused the bridge key"), "{err}");
++        let err = list_printers(&base, "sbb_short", &[], &[])
++            .await
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("malformed"), "{err}");
+     }
+ 
+     #[tokio::test(flavor = "multi_thread")]
+-- 
+2.43.0
+

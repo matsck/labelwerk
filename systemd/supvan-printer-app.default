@@ -62,9 +62,11 @@ SUPVAN_ROTATE=0
 # bluetooth), so BlueZ lets supvan-cups choose BLE.
 #SUPVAN_TRANSPORT=auto
 
-# Home Assistant, for printing through its Bluetooth (ESPHome proxies or its
-# adapter); needs the Stickerbox integration in Home Assistant and an access
-# token in /etc/credstore/supvan-printer-app.ha-token (root only, not here).
+# Printing through Home Assistant's Bluetooth is set up from Home Assistant
+# (the Stickerbox integration) or in Stickerbox: Settings -> Home Assistant.
+# The older way, set here, wins over those: Home Assistant's address, with an
+# access token in /etc/credstore/supvan-printer-app.ha-token (root only).
+# Such a token gives full access to Home Assistant; prefer the integration.
 # Plain http only.
 #SUPVAN_HA_URL=http://homeassistant.local:8123
 

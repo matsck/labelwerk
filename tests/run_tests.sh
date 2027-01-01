@@ -13,7 +13,8 @@
 # queue      queue scenarios: printer server restarts, cancels within a run, ...
 # multi      several printers: per-printer and shared queue, roll sizes, removing one
 # ui         browser tests (needs: pip install playwright && playwright install chromium)
-# attack     malformed and hostile input against both services
+# attack     malformed and hostile input against both services, and the
+#            Home Assistant bridge settings (their own services on spare ports)
 #
 # Needs the app's packages (python3-flask, -pil, -waitress, -markdown,
 # poppler-utils) and a supvan-printer-app built from the patched source.
@@ -152,7 +153,11 @@ for suite in "${SUITES[@]}"; do
       verdict attack/stickerbox "$WORK/attack-stickerbox.log" $rc
       (cd "$TESTS" && timeout 900 python3 fuzz_supvan.py "$SUP_PID") >"$WORK/attack-supvan.log" 2>&1; rc=$?
       grep -E "cases ok" "$WORK/attack-supvan.log" | tail -1 | sed 's/^/  /'
-      verdict attack/supvan "$WORK/attack-supvan.log" $rc ;;
+      verdict attack/supvan "$WORK/attack-supvan.log" $rc
+      stop
+      (cd "$TESTS" && PKG="$PKG" timeout 300 python3 bridge_settings.py) >"$WORK/attack-bridge.log" 2>&1; rc=$?
+      grep -E "bridge checks ok|FAIL" "$WORK/attack-bridge.log" | tail -1 | sed 's/^/  /'
+      verdict attack/bridge "$WORK/attack-bridge.log" $rc ;;
     *) echo "Unknown suite: $suite (all, installer, unit, queue, multi, ui, attack)" >&2; exit 2 ;;
   esac
 done
