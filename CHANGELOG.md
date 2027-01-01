@@ -4,7 +4,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 MAJOR.MINOR.PATCH (`VERSION`). Updating is `git pull` (or the new release)
 and `./install.sh`.
 
-## Unreleased
+## 1.2.0 (2027-01-01)
 
 - A label the printer gives up on is no longer reported as printed (patch
   25). The end of a run now also checks the printer's label counter (on the

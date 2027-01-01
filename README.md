@@ -48,6 +48,10 @@ all again.
 - Labels left on the roll, battery level and roll type
 - Several printers: a queue for each, or one shared queue that picks a printer by roll size (untested with real printers, see below)
 - API keys for scripts and Home Assistant
+- Experimental: print through Home Assistant's Bluetooth, so the printer only
+  has to be near an ESPHome Bluetooth proxy, not near the server. Needs the
+  [Stickerbox integration](https://github.com/matsck/stickerbox-ha) in Home
+  Assistant.
 
 ![The print queue](docs/screenshots/queue.png)
 
@@ -56,7 +60,9 @@ installer downloads it and applies the patches in [`patches/`](patches/).
 
 ## Tested with
 
-- One Katasymbol T50M Pro, connected over Bluetooth
+- One Katasymbol T50M Pro, connected over Bluetooth. Experimental: over
+  Bluetooth Low Energy, and through Home Assistant OS with one ESPHome
+  Bluetooth proxy (an Everything Presence Lite)
 - Labels of 40 × 30 mm and 50 × 80 mm
 - Debian 13 on amd64, in a VM with 1 core and 512 MB RAM and a USB Bluetooth
   adapter passed through
@@ -80,7 +86,9 @@ If you try one of these, please open an issue and say how it went.
   a temporary swap file for the build. The Rust toolchain (about 1 GB) stays
   installed for later updates.
 - Bluetooth the machine can use. In a VM, pass a USB Bluetooth adapter through
-  to it. `bluetoothctl list` should show a controller.
+  to it. `bluetoothctl list` should show a controller. Or, experimental:
+  Home Assistant with an ESPHome Bluetooth proxy near the printer and the
+  Stickerbox integration (see the technical reference).
 
 Close the vendor app on your phone before installing. While a phone is
 connected, the printer is busy.
