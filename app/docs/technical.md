@@ -639,7 +639,7 @@ entry](#print-queue), as `GET /api/queue/<id>` gives it) and `labels`.
 
 | Method & path | Body / query | Returns |
 |---|---|---|
-| `GET /api/status` | `?printer=<name>` (default: the first) | That printer: `online, state, reasons[], attention[], accepting, loaded, model, printer, label, details`; plus `server, headless, sizes[], rotation{}, allowed_rotations{}, queue{pending, labels, paused}, printers[]` (every printer as in `/api/printers`), `queue_mode, run_labels, shared` (`error` if unreachable). `details` (null without patch 9): `remaining, roll_max, roll{width_mm, height_mm, gap_mm, product, type, tag_id, tag_code}, battery (ok\|low\|usb), flags{…}, regs, unknown_bits, name, firmware, version, online, updated` |
+| `GET /api/status` | `?printer=<name>` (default: the first) | That printer: `online, state, reasons[], attention[], accepting, loaded, model, printer, label, details`; plus `server, headless, sizes[], rotation{}, allowed_rotations{}, queue{pending, labels, paused}, printers[]` (every printer as in `/api/printers`), `queue_mode, run_labels, shared` (`error` if unreachable). `details` (null without patch 9): `remaining, roll_max, roll{width_mm, height_mm, gap_mm, product, type, tag_id, tag_code}, battery (ok\|low\|usb), flags{…}, regs, unknown_bits, name, firmware, version, online, parked, updated`; `parked` = reached through Home Assistant and not linked right now, so everything is as of `updated`, `online` too |
 | `GET /api/settings` | — | `sizes, rotation, allowed_rotations, canvas, darkness, default_darkness, queue_mode, run_labels, max_run` |
 | `PUT /api/settings` | `{sizes?, rotation?: {"40x30": 90}, darkness?: 1–15 \| null, queue_mode?: printer\|shared, run_labels?: 0–50}` | as GET |
 | `GET /api/printers` | — | `{printers: [{name, label, online, attention, state, loaded, details, reported_size, manual_size, size, size_source (roll\|manual\|null), wait}]}` |
@@ -965,7 +965,8 @@ connection makes the printer beep. So a link is opened for a print (or the
 first check at start, or Identify) and closed `SUPVAN_HA_IDLE` seconds (60)
 after its last use. The 30-second status checks leave such a printer alone;
 its details (roll, labels left, battery) are read after every print and show
-as last known in between (`"parked": true` in `status.json`). A roll changed
+as last known in between (`"parked": true` in `status.json` and in the API's
+`details`; the pages then say when the printer was last seen). A roll changed
 while nothing prints shows up with the next print. `SUPVAN_HA_IDLE=0` keeps
 the link open instead, like a local Bluetooth printer. A printer that was
 off when the service started (so Home Assistant didn't list it) is looked up

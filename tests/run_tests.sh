@@ -105,8 +105,8 @@ for suite in "${SUITES[@]}"; do
       tail -1 "$WORK/installer.log" | sed 's/^/  /'
       verdict installer "$WORK/installer.log" $rc ;;
     unit)
-      echo "== unit tests (queue, access, admin)"
-      (cd "$TESTS" && timeout 300 python3 queue_unit.py && timeout 300 python3 auth_unit.py && timeout 300 python3 admin_unit.py) >"$WORK/unit.log" 2>&1; rc=$?
+      echo "== unit tests (queue, access, admin, app)"
+      (cd "$TESTS" && timeout 300 python3 queue_unit.py && timeout 300 python3 auth_unit.py && timeout 300 python3 admin_unit.py && timeout 300 python3 app_unit.py) >"$WORK/unit.log" 2>&1; rc=$?
       tail -1 "$WORK/unit.log" | sed 's/^/  /'
       verdict unit "$WORK/unit.log" $rc ;;
     queue)

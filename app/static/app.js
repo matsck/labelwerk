@@ -684,6 +684,13 @@ async function confirmRoll(size, count = 1, forPrinter = null) {
   return confirmDialog("Not enough labels on the roll", text + runsOut, "Print anyway");
 }
 
+/** When a printer was last seen, if nobody knows whether it's still on: one
+ *  reached through Home Assistant is only linked around prints. Else "". */
+function lastSeen(p) {
+  const d = p.details;
+  return d && d.parked && p.online && p.state !== "processing" ? fmtTime(d.updated) || "earlier" : "";
+}
+
 function batteryText(b) {
   return { low: "Low — charge soon", usb: "On USB power", ok: "OK" }[b] || "unknown";
 }
@@ -713,10 +720,12 @@ async function refreshStatus() {
   } else if (s.online) {
     const d = s.details || {};
     const low = d.battery === "low";
-    pill.classList.add(low ? "warn" : "ok");
+    const seen = lastSeen(s);
+    if (low || !seen) pill.classList.add(low ? "warn" : "ok");   // neutral when not known to be on
     text = `${who} · ${s.loaded ? sizeLabel(s.loaded) + " loaded" : "ready"}`;
     if (d.remaining != null) text += ` · ${d.remaining} left`;
     if (low) text += " · battery low";
+    if (seen) text += ` · last seen ${seen}`;
   } else if (s.server) {
     pill.classList.add("warn");
     text = `${list.length > 1 ? who : "Printer"} off or out of range — jobs wait`;
@@ -2001,8 +2010,10 @@ function renderPrinterInfo() {
   const chosen = list.length > 1 ? printerByName(pick.value) : null;
   const s = chosen ? { ...chosen, server: top.server, printer: chosen.name, error: top.error } : top;
   const d = s.details || null;
+  const seen = lastSeen(s);
   const rows = [
-    ["Status", s.online ? (s.attention && s.attention.length ? s.attention.join(", ") + " — jobs wait" : "Ready")
+    ["Status", s.online ? (s.attention && s.attention.length ? s.attention.join(", ") + " — jobs wait"
+      : seen ? `Not connected right now, last seen ${seen}. Stickerbox connects when you print.` : "Ready")
       : s.server ? "Not reachable (off, asleep or out of range). Jobs wait until it's back." : "Printer server not reachable"],
     ["Model", s.model || "—"],
   ];
@@ -2062,7 +2073,8 @@ function renderPrinters(s) {
     await refreshStatus(); renderSettings();
   };
   $("#printer-list").replaceChildren(...list.map((p) => {
-    const status = p.online ? (p.attention && p.attention.length ? p.attention.join(", ") : "Ready") : "Off or out of range";
+    const status = p.online ? (p.attention && p.attention.length ? p.attention.join(", ")
+      : lastSeen(p) ? `Not connected right now, last seen ${lastSeen(p)}` : "Ready") : "Off or out of range";
     const rows = [el("h3", {}, p.label, p.label !== p.name ? el("span", { class: "muted", text: p.name }) : "")];
     rows.push(el("p", { class: "muted small", text: status + (p.details && p.details.remaining != null ? ` · ${p.details.remaining} labels left` : "") }));
     if (p.size_source === "roll") rows.push(el("p", { text: `Roll: ${sizeLabel(p.size)} — reported by the roll` }));

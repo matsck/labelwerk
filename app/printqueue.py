@@ -217,6 +217,7 @@ class PrintQueue:
         self.send_errors: dict[str, str] = {}   # item id -> why sending it failed
         self.sending: set[str] = set()           # items whose run is being handed over right now
         self.cancel_after_send: set[str] = set()  # ... and cancelled meanwhile
+        self.canceling: dict[str, int] = {}      # items -> cancels under way; no more of them is sent
         self._load()
         self.thread = threading.Thread(target=self._run, name="print-queue", daemon=True)
 
@@ -501,6 +502,21 @@ class PrintQueue:
                     shared_runs.append((p, members))
                 else:
                     own.append(p)
+            # The printer server is asked without the lock: until that's
+            # settled, the worker must not send another part (see _pick).
+            self.canceling[qid] = self.canceling.get(qid, 0) + 1
+        try:
+            return self._cancel_sent(item, own, shared_runs)
+        finally:
+            with self.lock:
+                self.canceling[qid] -= 1
+                if not self.canceling[qid]:
+                    del self.canceling[qid]
+            self.wake.set()
+
+    def _cancel_sent(self, item: dict, own: list[dict], shared_runs: list[tuple]) -> dict:
+        """The part of cancel() that talks to the printer server."""
+        qid = item["id"]
         for p, members in shared_runs:
             self._cancel_in_run(item, p, members)   # raises QueueError: refused, nothing more changed
         printed = []
@@ -521,7 +537,6 @@ class PrintQueue:
                 else:
                     self._finish(item, "canceled", "")
                     self.log("info", f"Cancelled “{item['name']}”")
-        self.wake.set()
         return self.view(qid)
 
     def _cancel_own(self, item: dict, part: dict) -> bool:
@@ -890,7 +905,8 @@ class PrintQueue:
         key = ((lambda i: (at_printer(i), i["order"])) if self.shared
                else (lambda i: (i["state"] == "queued", i["order"])))
         candidates = sorted((i for i in self.items.values()
-                             if i["state"] not in FINISHED and has_queued(i) and self._eligible(i, printer)),
+                             if i["state"] not in FINISHED and has_queued(i) and self._eligible(i, printer)
+                             and i["id"] not in self.canceling),
                             key=key)
         for front in candidates:
             if not self.shared and any(p["state"] == "sent" for p in front["parts"]):
@@ -910,7 +926,8 @@ class PrintQueue:
                 return group
             size, labels = len(doc), part["labels"]
             behind = sorted((i for i in self.items.values()
-                             if i["state"] == "queued" and i["order"] > front["order"]),
+                             if i["state"] == "queued" and i["order"] > front["order"]
+                             and i["id"] not in self.canceling),
                             key=lambda i: i["order"])
             for other in behind:
                 if not self._eligible(other, printer):

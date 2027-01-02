@@ -40,7 +40,26 @@ async def main():
             text = (await dlg.text_content()) if await dlg.count() else ""
             check(f"{name}: a print needing more labels than are left asks first", "Not enough labels" in text, text[:80])
             await pg.screenshot(path=SHOTS / f"{name}-low-roll-dialog.png")
-            await pg.keyboard.press("Escape"); await pg.close()
+            await pg.keyboard.press("Escape")
+
+            # Reached through Home Assistant and not linked right now.
+            async def parked(route):
+                resp = await route.fetch()
+                s = await resp.json()
+                s.update(online=True, attention=[], state="idle")
+                s["details"].update(parked=True, updated=1767225600)
+                await route.fulfill(response=resp, json=s)
+            await pg.route("**/api/status*", parked)
+            await pg.evaluate("() => refreshStatus().then(() => renderSettings())")
+            await pg.wait_for_timeout(500)
+            pill = await pg.text_content("#status .status-text")
+            green = await pg.evaluate("() => document.querySelector('#status').classList.contains('ok')")
+            info = await pg.text_content("#printer-info")
+            check(f"{name}: a printer that isn't linked right now: last seen, not Ready",
+                  "last seen" in pill and not green and "Not connected right now" in info, f"{pill} | {info[:90]}")
+            await pg.screenshot(path=SHOTS / f"{name}-parked.png")
+            await pg.unroute_all(behavior="ignoreErrors")
+            await pg.close()
         await b.close()
     finish(errors)
 asyncio.run(main())
