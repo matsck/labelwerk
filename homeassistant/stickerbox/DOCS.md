@@ -8,21 +8,15 @@ install with HACS.
 ## Setup
 
 1. Start the app. To have it in the sidebar, turn on "Show in sidebar".
-2. Install the Stickerbox integration (0.2 or newer) and restart Home
+2. Install the Stickerbox integration (0.4 or newer) and restart Home
    Assistant.
-3. If Settings → Devices & services shows **Stickerbox** as discovered,
-   choose "Add" and confirm. That's all.
+3. Settings → Devices & services → "Add integration" → Stickerbox →
+   "Stickerbox app on this Home Assistant", then submit. Address and key are
+   filled in. (If Stickerbox is shown as discovered, "Add" there does the
+   same.)
 
-If it isn't discovered, or the integration is already set up with a
-Stickerbox server:
-
-1. In the app: Settings → Access → Keys for programs → create a key.
-2. In the integration: "Add integration" (or ⋮ → "Reconfigure"). The address
-   is in the app's log ("For the Stickerbox integration: ..."). It looks like
-   `http://1a2b3c4d-stickerbox:8098`.
-3. In the integration's options choose "Let Stickerbox use it", with
-   `http://homeassistant:8123` as Home Assistant's address and "Only through
-   Home Assistant".
+If the integration is already set up with a Stickerbox server: ⋮ →
+"Reconfigure" → "Stickerbox app on this Home Assistant".
 
 Then switch the printer on and print a test label: Settings → Label sizes.
 
