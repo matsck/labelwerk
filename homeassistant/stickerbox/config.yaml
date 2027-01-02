@@ -3,7 +3,7 @@
 # version below, so raise the version with every change that should reach
 # Home Assistant.
 name: Stickerbox
-version: 1.3.0-beta.1
+version: 1.3.0-beta.2
 slug: stickerbox
 description: Design and print labels on Supvan / Katasymbol T50 label printers
 url: https://github.com/matsck/stickerbox

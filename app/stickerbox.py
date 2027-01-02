@@ -498,8 +498,8 @@ def printer_names(refresh: bool = False) -> list[str]:
         if n not in names and len(names) < MAX_PRINTERS:
             names.append(n)
     if not names:
-        raise ipp.IppError("supvan-cups is running but has no printer registered. "
-                           "Turn the printer on and restart supvan-printer-app.")
+        raise ipp.IppError("No printer found yet. Turn it on: through Home Assistant it shows up by itself "
+                           "within half a minute, otherwise restart supvan-printer-app.")
     _names_cache.update(names=names, at=now)
     return list(names)
 

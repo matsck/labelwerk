@@ -1,0 +1,502 @@
+From 049ec8e3b5028b2bc561431ec1bdd126806fcc33 Mon Sep 17 00:00:00 2001
+From: Stickerbox <stickerbox@localhost>
+Date: Sat, 2 Jan 2027 09:35:25 +0000
+Subject: [PATCH] Find printers through Home Assistant after the start, notice
+ when they're off
+
+Printers were searched for only when supvan-cups started. One that was
+switched off then, or a Home Assistant bridge set up later without a change
+of the transport (as in the Home Assistant app), was never found until a
+restart with the printer switched on. And a printer once reached was never
+checked again between prints: it stayed "online" after it was switched off,
+or "offline" after a print that failed and was cancelled.
+
+- While no printer is registered, ask Home Assistant every 10 s, otherwise
+  every 5 minutes for further ones, and register new ones as the search at
+  start does (same name, kept in the state file).
+- At every status check (30 s), ask Home Assistant whether it still hears the
+  printer. Missing three times in a row, it's offline; listed again, it's
+  checked once over a new link. No connection to the printer, no beep,
+  otherwise. Home Assistant forgets a silent device after some minutes.
+- A failed link makes the next status check look again, after 45 s instead
+  of 5 minutes.
+- These questions share one connection to Home Assistant, pause for a minute
+  after an error and for 30 minutes after a refused key (each try counts as
+  a failed login there).
+---
+ crates/supvan-app/src/ha_link.rs    | 138 +++++++++++++++++++++++++++-
+ crates/supvan-app/src/ipp_server.rs | 115 ++++++++++++++++++++++-
+ crates/supvan-discover/src/ha.rs    |  43 ++++++---
+ crates/supvan-proto/src/ha.rs       |  58 +++++++-----
+ 4 files changed, 305 insertions(+), 49 deletions(-)
+
+diff --git a/crates/supvan-app/src/ha_link.rs b/crates/supvan-app/src/ha_link.rs
+index 62bf8bb..0dd6907 100644
+--- a/crates/supvan-app/src/ha_link.rs
++++ b/crates/supvan-app/src/ha_link.rs
+@@ -8,7 +8,8 @@
+ //! 60; `0` keeps it open like a local Bluetooth link). After a first check
+ //! at start the 30-second status checks are skipped: the printer's details
+ //! are refreshed after every print, and stay marked as last known in
+-//! between, instead of a reconnect (and a beep) every 30 s.
++//! between, instead of a reconnect (and a beep) every 30 s. Home Assistant is
++//! asked instead whether it still hears the printer ([`gone`]).
+ 
+ use std::collections::HashMap;
+ use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
+@@ -308,10 +309,11 @@ pub fn settle() -> Duration {
+ static LAST_USED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+ /// Addresses checked successfully since start.
+ static CHECKED: LazyLock<Mutex<HashMap<String, ()>>> = LazyLock::new(Default::default);
+-/// When a first check last failed, per address (to retry every few minutes
+-/// instead of every 30 s while the printer is off).
++/// When a first check last failed, per address. Home Assistant still lists a
++/// printer for a while after it was switched off; a short wait, so one that is
++/// switched on again isn't shown as off (and prints held back) for long.
+ static LAST_FAILED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+-const RECHECK_AFTER_FAILURE: Duration = Duration::from_secs(300);
++const RECHECK_AFTER_FAILURE: Duration = Duration::from_secs(45);
+ 
+ pub fn touch(addr: &str) {
+     LAST_USED
+@@ -326,6 +328,9 @@ pub fn dialed(addr: &str, ok: bool) {
+         LAST_FAILED.lock().unwrap().remove(addr);
+         touch(addr);
+     } else {
++        // Check again, or a printer marked off by a failed print would stay
++        // so: nothing else looks at it until the next print.
++        CHECKED.lock().unwrap().remove(addr);
+         LAST_FAILED
+             .lock()
+             .unwrap()
+@@ -333,9 +338,113 @@ pub fn dialed(addr: &str, ok: bool) {
+     }
+ }
+ 
++/// Status checks in a row Home Assistant must not list a printer before it
++/// counts as off: right after Home Assistant starts, or after a long print
++/// (connected printers don't advertise), it isn't listed for a moment.
++const MISSES: u32 = 3;
++/// Leave Home Assistant alone for this long after it didn't answer, or after
++/// it refused the key: each try counts as a failed login there, and could get
++/// this address banned.
++const ASK_AFTER_ERROR: Duration = Duration::from_secs(60);
++const ASK_AFTER_REFUSAL: Duration = Duration::from_secs(1800);
++
++/// Ask over one connection kept for it, instead of a new one every time: a
++/// login less for Home Assistant, and the integration up to 0.4.0 goes on
++/// counting closed connections, and takes no more after eight. Home Assistant
++/// closes it when nothing was asked for two minutes.
++async fn ask_over_kept_connection(
++    cfg: &HaConfig,
++) -> Result<Vec<supvan_discover::ha::HaCandidate>, String> {
++    use supvan_proto::ha::HaClient;
++    type Kept = Option<(String, String, HaClient)>;
++    static KEPT: LazyLock<tokio::sync::Mutex<Kept>> = LazyLock::new(Default::default);
++    let mut kept = KEPT.lock().await;
++    if let Some((url, token, client)) = &*kept
++        && *url == cfg.url
++        && *token == cfg.token
++        && client.is_open()
++        && let Ok(found) = supvan_discover::ha::list_candidates_over(client).await
++    {
++        return Ok(found);
++    }
++    *kept = None;
++    let client = HaClient::connect(&cfg.url, &cfg.token)
++        .await
++        .map_err(|e| e.to_string())
++        .inspect_err(|e| log::warn!("ha: looking for printers: {e}"))?;
++    let found = supvan_discover::ha::list_candidates_over(&client).await?;
++    *kept = Some((cfg.url.clone(), cfg.token.clone(), client));
++    Ok(found)
++}
++
++/// The printers Home Assistant sees, for the searches and checks that repeat
++/// by themselves. `None`: no settings, no answer, or asked again too soon
++/// after an error (new settings are tried at once).
++pub async fn ask() -> Option<Vec<supvan_discover::ha::HaCandidate>> {
++    /// Until when to wait, and with which address and key it went wrong.
++    static PAUSE: Mutex<Option<(Instant, String, String)>> = Mutex::new(None);
++    let cfg = config()?;
++    if let Some((until, url, token)) = &*PAUSE.lock().unwrap()
++        && *until > Instant::now()
++        && *url == cfg.url
++        && *token == cfg.token
++    {
++        return None;
++    }
++    match ask_over_kept_connection(&cfg).await {
++        Ok(found) => {
++            *PAUSE.lock().unwrap() = None;
++            note_ok();
++            Some(found)
++        }
++        Err(e) => {
++            let wait = if e.contains("refused the") {
++                ASK_AFTER_REFUSAL
++            } else {
++                ASK_AFTER_ERROR
++            };
++            *PAUSE.lock().unwrap() = Some((Instant::now() + wait, cfg.url, cfg.token));
++            note_error(&e);
++            None
++        }
++    }
++}
++
++/// Whether the printer at `addr` is off: Home Assistant, asked at every
++/// status check, no longer hears it. Costs no connection (and no beep). Home
++/// Assistant itself forgets a silent device only after some minutes. `false`
++/// too when Home Assistant doesn't answer, which says nothing about the
++/// printer.
++pub async fn gone(addr: &str) -> bool {
++    static UNHEARD: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
++    let Some(found) = ask().await else {
++        return false;
++    };
++    let listed = found.iter().any(|c| c.address.eq_ignore_ascii_case(addr));
++    let gone = count_miss(&mut UNHEARD.lock().unwrap(), addr, listed);
++    if gone && CHECKED.lock().unwrap().remove(addr).is_some() {
++        log::info!("ha: {addr} is no longer heard, taking it as switched off");
++    }
++    if gone {
++        // Check as soon as it is listed again.
++        LAST_FAILED.lock().unwrap().remove(addr);
++    }
++    gone
++}
++
++fn count_miss(unheard: &mut HashMap<String, u32>, addr: &str, listed: bool) -> bool {
++    if listed {
++        unheard.remove(addr);
++        return false;
++    }
++    let n = unheard.entry(addr.to_string()).or_insert(0);
++    *n = n.saturating_add(1);
++    *n >= MISSES
++}
++
+ /// Whether a status check should leave the printer at `addr` alone: links
+ /// are released when idle and the printer was checked once already (or
+-/// failed a first check less than five minutes ago). Checks over a link that
++/// failed a first check less than a minute ago). Checks over a link that
+ /// happens to be open are skipped too, so they never keep it open; the
+ /// details are refreshed after every print instead.
+ pub fn skip_check(addr: &str) -> bool {
+@@ -412,6 +521,25 @@ mod tests {
+         assert!(skip_check(a), "failed a moment ago: wait");
+         dialed(a, true);
+         assert!(skip_check(a), "checked once: leave it to the prints");
++        dialed(a, false);
++        assert!(
++            !CHECKED.lock().unwrap().contains_key(a),
++            "a failed print: check again"
++        );
++    }
++
++    #[test]
++    fn off_after_several_misses() {
++        let mut m = HashMap::new();
++        assert!(!count_miss(&mut m, "a", false));
++        assert!(!count_miss(&mut m, "a", false));
++        assert!(!count_miss(&mut m, "a", true), "heard: starts over");
++        for _ in 1..MISSES {
++            assert!(!count_miss(&mut m, "a", false));
++        }
++        assert!(count_miss(&mut m, "a", false));
++        assert!(count_miss(&mut m, "a", false));
++        assert!(!count_miss(&mut m, "a", true));
+     }
+ 
+     #[test]
+diff --git a/crates/supvan-app/src/ipp_server.rs b/crates/supvan-app/src/ipp_server.rs
+index ba18858..7b9722f 100644
+--- a/crates/supvan-app/src/ipp_server.rs
++++ b/crates/supvan-app/src/ipp_server.rs
+@@ -291,11 +291,18 @@ impl DeviceBackend for SupvanDeviceBackend {
+         // Through Home Assistant: no reconnect (and beep) every 30 s. The
+         // details are refreshed after each print; `None` keeps the state.
+         #[cfg(feature = "ha")]
+-        if let Some((addr, open)) = crate::device::ha_link(&config.device_uri)
+-            && crate::ha_link::skip_check(&addr)
+-        {
+-            crate::info::set_parked(&config.name, !open);
+-            return None;
++        if let Some((addr, open)) = crate::device::ha_link(&config.device_uri) {
++            if !open && crate::ha_link::idle().is_some() && crate::ha_link::gone(&addr).await {
++                crate::info::set_offline(&config.name);
++                return Some(PollStatus {
++                    reasons: PrinterReason::OFFLINE,
++                    ..Default::default()
++                });
++            }
++            if crate::ha_link::skip_check(&addr) {
++                crate::info::set_parked(&config.name, !open);
++                return None;
++            }
+         }
+         let Some(dev) = crate::device::open_uri(&config.device_uri).await else {
+             // Device unreachable (powered off / unplugged / BT down). Report
+@@ -477,6 +484,78 @@ async fn run_one_job(
+     }
+ }
+ 
++/// How often to ask Home Assistant for printers that aren't registered yet:
++/// while there is no printer at all, and otherwise (another printer).
++#[cfg(feature = "ha")]
++const SEARCH_NO_PRINTER: std::time::Duration = std::time::Duration::from_secs(10);
++#[cfg(feature = "ha")]
++const SEARCH_MORE: std::time::Duration = std::time::Duration::from_secs(300);
++
++/// Add printers that show up through Home Assistant after the start: the
++/// printer was off then, or the bridge was only set up later. Without this
++/// the service had to be restarted with the printer switched on.
++#[cfg(feature = "ha")]
++async fn watch_for_ha_printers(registry: PrinterRegistry, state_path: std::path::PathBuf) {
++    if crate::device::transport() == crate::device::TransportPref::Ble
++        || supvan_discover::is_mock_mode()
++    {
++        return;
++    }
++    let mut searched = std::time::Instant::now();
++    loop {
++        // Short steps, so a bridge set up meanwhile is used soon.
++        tokio::time::sleep(SEARCH_NO_PRINTER).await;
++        let none = registry.read().is_empty();
++        if !none && searched.elapsed() < SEARCH_MORE {
++            continue;
++        }
++        let Some(found) = crate::ha_link::ask().await else {
++            continue;
++        };
++        searched = std::time::Instant::now();
++        let found = found.into_iter().map(|c| (c.address, c.name)).collect();
++        if add_ha_printers(&registry, found) {
++            Server::persist(&registry, &state_path);
++        }
++    }
++}
++
++/// Register the printers in `found` (address, name) that aren't yet, as the
++/// search at start does. Returns whether any was added.
++#[cfg(feature = "ha")]
++fn add_ha_printers(registry: &PrinterRegistry, found: Vec<(String, String)>) -> bool {
++    let mut added = false;
++    for (address, name) in found {
++        let slug = slug(&name);
++        let uri = format!("{}{slug}", crate::device::SUPVAN_SCHEME);
++        if registry.read().iter().any(|p| p.config.device_uri == uri) {
++            continue;
++        }
++        let model = models::bt_model_for_name(&name).unwrap_or("T50 Series");
++        let info = format!("Supvan {model} {name}");
++        if supvan_discover::is_ignored(&[&name, &info, &address]) {
++            continue;
++        }
++        let device_id = format!("MFG:Supvan;MDL:{model};CMD:SUPVAN;");
++        let Some(driver) = SupvanDeviceBackend.driver_for_device(&device_id, &uri) else {
++            continue;
++        };
++        // Named as the framework names printers found at start.
++        let queue = self::slug(&info).replace('-', "_").to_ascii_lowercase();
++        let Some(config) = config_from_family(&queue, &info, &driver, &uri, &device_id) else {
++            continue;
++        };
++        crate::device::note_model(model);
++        crate::device::register_supvan(&slug, None, None, None, Some(address));
++        log::info!("found {name} through Home Assistant, adding it as {queue}");
++        registry
++            .write()
++            .push(ipp_printer_app::PrinterRecord::new(config));
++        added = true;
++    }
++    added
++}
++
+ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+     models::load();
+ 
+@@ -489,6 +568,9 @@ pub async fn run_server(host: &str, port: u16) -> std::io::Result<()> {
+     prune_stale_supvan(&registry);
+     Server::persist(&registry, &state_path);
+ 
++    #[cfg(feature = "ha")]
++    tokio::spawn(watch_for_ha_printers(registry.clone(), state_path.clone()));
++
+     let registry_print = registry.clone();
+     let print_job = Arc::new(
+         move |ctx: JobContext, raster: Arc<[u8]>, copies: u32| -> ipp_printer_app::PrintJobFuture {
+@@ -777,6 +859,29 @@ fn prune_stale_supvan(registry: &PrinterRegistry) {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[cfg(feature = "ha")]
++    #[test]
++    fn printers_found_later_are_added_once() {
++        models::load();
++        let registry: PrinterRegistry = Arc::new(RwLock::new(Vec::new()));
++        let found = || {
++            vec![(
++                "A4:93:40:00:00:01".to_string(),
++                "T0178B2603097351".to_string(),
++            )]
++        };
++        assert!(add_ha_printers(&registry, found()));
++        assert!(!add_ha_printers(&registry, found()));
++        let printers = registry.read();
++        assert_eq!(printers.len(), 1);
++        // The name the framework would give it at start.
++        let model = models::bt_model_for_name("T0178B2603097351").unwrap_or("T50 Series");
++        let expected = format!("supvan {model} T0178B2603097351")
++            .to_ascii_lowercase()
++            .replace(' ', "_");
++        assert_eq!(printers[0].config.name, expected);
++    }
++
+     #[test]
+     fn local_only_listen_addresses() {
+         for h in [
+diff --git a/crates/supvan-discover/src/ha.rs b/crates/supvan-discover/src/ha.rs
+index 80b6077..e6e80be 100644
+--- a/crates/supvan-discover/src/ha.rs
++++ b/crates/supvan-discover/src/ha.rs
+@@ -15,30 +15,43 @@ pub struct HaCandidate {
+ /// Ask Home Assistant at `base` for the Supvan printers it sees. Errors are
+ /// logged and give an empty list, like the other scans.
+ pub async fn list_candidates(base: &str, token: &str) -> Vec<HaCandidate> {
+-    list_candidates_checked(base, token)
++    let found = list_candidates_checked(base, token)
+         .await
+-        .unwrap_or_default()
++        .unwrap_or_default();
++    for p in &found {
++        log::info!(
++            "ha discover: found {} ({}) through Home Assistant",
++            p.name,
++            p.address
++        );
++    }
++    found
+ }
+ 
+ /// Like [`list_candidates`], but says what went wrong.
+ pub async fn list_candidates_checked(base: &str, token: &str) -> Result<Vec<HaCandidate>, String> {
+     let prefixes = models::bt_name_prefixes();
+-    let list = supvan_proto::ha::list_printers(base, token, &[models::SUPVAN_OUI], &prefixes)
+-        .await
+-        .map_err(|e| {
+-            log::warn!("ha discover: {e}");
+-            e.to_string()
+-        })?;
++    candidates(supvan_proto::ha::list_printers(base, token, &[models::SUPVAN_OUI], &prefixes).await)
++}
++
++/// Like [`list_candidates_checked`], over an open connection.
++pub async fn list_candidates_over(
++    client: &supvan_proto::ha::HaClient,
++) -> Result<Vec<HaCandidate>, String> {
++    let prefixes = models::bt_name_prefixes();
++    candidates(client.printers(&[models::SUPVAN_OUI], &prefixes).await)
++}
++
++fn candidates(
++    list: supvan_proto::error::Result<Vec<supvan_proto::ha::HaPrinter>>,
++) -> Result<Vec<HaCandidate>, String> {
++    let list = list.map_err(|e| {
++        log::warn!("ha discover: {e}");
++        e.to_string()
++    })?;
+     Ok(list
+         .into_iter()
+         .filter(|p| models::is_matching_bt_device(&p.address, &p.name))
+-        .inspect(|p| {
+-            log::info!(
+-                "ha discover: found {} ({}) through Home Assistant",
+-                p.name,
+-                p.address
+-            )
+-        })
+         .map(|p| HaCandidate {
+             address: p.address,
+             name: p.name,
+diff --git a/crates/supvan-proto/src/ha.rs b/crates/supvan-proto/src/ha.rs
+index 725b218..383e4ce 100644
+--- a/crates/supvan-proto/src/ha.rs
++++ b/crates/supvan-proto/src/ha.rs
+@@ -532,8 +532,16 @@ mod imp {
+         ouis: &[&str],
+         prefixes: &[String],
+     ) -> Result<Vec<HaPrinter>> {
+-        let client = HaClient::connect(base, token).await?;
+-        let res = client
++        HaClient::connect(base, token)
++            .await?
++            .printers(ouis, prefixes)
++            .await
++    }
++
++    impl HaClient {
++        /// The label printers Home Assistant sees, over this connection.
++        pub async fn printers(&self, ouis: &[&str], prefixes: &[String]) -> Result<Vec<HaPrinter>> {
++            let res = self
+             .call(
+                 json!({"type": "stickerbox/printers", "ouis": ouis, "prefixes": prefixes}),
+                 CALL_TIMEOUT,
+@@ -546,29 +554,31 @@ mod imp {
+                 ),
+                 e => e,
+             })?;
+-        let list = res
+-            .get("printers")
+-            .and_then(Value::as_array)
+-            .map(|a| a.as_slice())
+-            .unwrap_or_default();
+-        Ok(list
+-            .iter()
+-            .take(256)
+-            .filter_map(|p| {
+-                let address = p.get("address")?.as_str()?;
+-                let name = p.get("name")?.as_str()?;
+-                let valid_addr = address.len() == 17
+-                    && address
+-                        .split(':')
+-                        .all(|o| o.len() == 2 && o.chars().all(|c| c.is_ascii_hexdigit()));
+-                let valid_name =
+-                    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| !c.is_control());
+-                (valid_addr && valid_name).then(|| HaPrinter {
+-                    address: address.to_ascii_uppercase(),
+-                    name: name.to_string(),
++            let list = res
++                .get("printers")
++                .and_then(Value::as_array)
++                .map(|a| a.as_slice())
++                .unwrap_or_default();
++            Ok(list
++                .iter()
++                .take(256)
++                .filter_map(|p| {
++                    let address = p.get("address")?.as_str()?;
++                    let name = p.get("name")?.as_str()?;
++                    let valid_addr = address.len() == 17
++                        && address
++                            .split(':')
++                            .all(|o| o.len() == 2 && o.chars().all(|c| c.is_ascii_hexdigit()));
++                    let valid_name = !name.is_empty()
++                        && name.len() <= 64
++                        && name.chars().all(|c| !c.is_control());
++                    (valid_addr && valid_name).then(|| HaPrinter {
++                        address: address.to_ascii_uppercase(),
++                        name: name.to_string(),
++                    })
+                 })
+-            })
+-            .collect())
++                .collect())
++        }
+     }
+ 
+     /// A write or a reply slower than this is logged: the link stalled.
+-- 
+2.43.0
+

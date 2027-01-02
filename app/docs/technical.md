@@ -29,7 +29,7 @@ IPP name (see [Useful commands](#useful-commands)).
                                     label printer   (RFID tag on the roll → label size)
 ```
 
-- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-six local
+- **supvan-cups** (<https://github.com/heeen/supvan-cups>, plus twenty-seven local
   patches) is the printer driver: protocol, roll detection, holding jobs while
   the printer is off, and an IPP Everywhere printer any OS can use.
 - **Stickerbox** never talks to the printer. It renders labels at the
@@ -236,6 +236,7 @@ Twenty-three commits on top of upstream `908430b`, in `patches/` (apply in order
 | 24 | `0024-Reach-printers-through-Home-Assistant-s-Bluetooth-…` | Reaches printers through Home Assistant's Bluetooth (an ESPHome Bluetooth proxy or its adapter) with the Stickerbox integration: `SUPVAN_TRANSPORT=ha`, `SUPVAN_HA_URL`, a token. The link is held only while printing or checking. `supvan-cli … ha://<address>` too |
 | 25 | `0025-Never-report-labels-as-printed-that-the-printer-didn.patch` | A run ends only when the printer's label counter shows every label (T50M Pro, or a counter seen working). A label the printer gave up on is printed again on the retry; if it's missing a second time in a row, the print fails with a message instead of being reported printed |
 | 26 | `0026-Home-Assistant-bridge-key-and-settings-endpoint.patch` | Reaches Home Assistant with the integration's bridge key (its own endpoint, nothing else in Home Assistant). The bridge settings live in a root-only file, changed through a local endpoint that answers only to the installer's secret; `SUPVAN_TRANSPORT` and `SUPVAN_HA_URL` still win |
+| 27 | `0027-Find-printers-through-Home-Assistant-after-the-start.patch` | Registers a printer that Home Assistant sees only after supvan-cups started (it was off, or the bridge was set up later), without a restart. Asks Home Assistant at every status check whether it still hears the printer, so one that was switched off goes offline, and comes back by itself |
 
 Each patch's commit message explains the why and how in detail
 (`git -C /opt/supvan-cups log`, or the top of each `.patch` file). What you
@@ -295,12 +296,12 @@ raster page 0: 8000x16000 dots is more than 40000000 pixels
 
 ## Updating supvan-cups (git)
 
-`/opt/supvan-cups` is upstream plus our twenty-six commits.
+`/opt/supvan-cups` is upstream plus our twenty-seven commits.
 
 ```bash
 cd /opt/supvan-cups
 git status                 # must be clean
-git log --oneline -26      # our twenty-six commits on top of upstream
+git log --oneline -27      # our twenty-seven commits on top of upstream
 git fetch origin
 git rebase origin/master   # replays our commits onto the new upstream
 make build
@@ -963,14 +964,18 @@ else (the print protocol, resuming, darkness) stays in supvan-cups.
 **Connection slots.** A proxy has only a few connection slots, and every new
 connection makes the printer beep. So a link is opened for a print (or the
 first check at start, or Identify) and closed `SUPVAN_HA_IDLE` seconds (60)
-after its last use. The 30-second status checks leave such a printer alone;
-its details (roll, labels left, battery) are read after every print and show
+after its last use. The 30-second status checks don't connect to such a
+printer; they ask Home Assistant whether it still hears it (patch 27). Three
+checks without it, and it counts as off; heard again, it's checked once over a
+new link (one beep). Home Assistant takes some minutes to forget a printer
+that went silent, so "off" shows up late. Its details (roll, labels left, battery) are read after every print and show
 as last known in between (`"parked": true` in `status.json` and in the API's
 `details`; the pages then say when the printer was last seen). A roll changed
 while nothing prints shows up with the next print. `SUPVAN_HA_IDLE=0` keeps
 the link open instead, like a local Bluetooth printer. A printer that was
-off when the service started (so Home Assistant didn't list it) is looked up
-again when it's needed, at most every 30 s: switch it on and print.
+off when the service started (so Home Assistant didn't list it) is found once
+it's switched on: Home Assistant is asked every 10 s while no printer is
+registered, every 5 minutes for further ones, over one connection kept for it.
 
 **Setting it up.** The proxy that hears the printer must allow active
 connections (ESPHome: `bluetooth_proxy: active: true`, the default).

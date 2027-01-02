@@ -972,8 +972,8 @@ class PrintQueue:
             self.known = printers
             self.shared = cfg.get("mode") == "shared" and len(printers) >= 2
             if not printers:
-                return self._server_down("supvan-cups is running but has no printer registered. "
-                                         "Turn the printer on and restart supvan-printer-app.")
+                return self._server_down("No printer found yet. Turn it on: through Home Assistant it shows up "
+                                         "by itself within half a minute, otherwise restart supvan-printer-app.")
             if not unfinished:
                 return WAIT_RECHECK_S
             run = cfg.get("run", 0) if isinstance(cfg.get("run"), int) else 0

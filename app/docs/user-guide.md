@@ -148,9 +148,10 @@ page), which Home Assistant it uses and whether it works (the last error,
 or when it last connected). *Turn off* goes back to the server's own
 Bluetooth.
 
-Such a printer is only connected around prints. In between, Stickerbox can't
-tell whether it's still switched on, so the status says when it was *last
-seen*. Just print: Stickerbox connects then, and if the printer is off the
+Such a printer is only connected around prints. In between, the
+status says when it was *last seen*. Once Home Assistant stops hearing the
+printer, which takes some minutes after you switch it off, it shows as off.
+Nothing has to be restarted when it's back on. Just print: Stickerbox connects then, and if the printer is off the
 print waits.
 
 The easy way to set it up is from Home Assistant: add the Stickerbox

@@ -8,7 +8,7 @@ install with HACS.
 ## Setup
 
 1. Start the app. To have it in the sidebar, turn on "Show in sidebar".
-2. Install the Stickerbox integration (0.4 or newer) and restart Home
+2. Install the Stickerbox integration (0.4.1 or newer) and restart Home
    Assistant.
 3. Settings → Devices & services → "Add integration" → Stickerbox →
    "Stickerbox app on this Home Assistant", then submit. Address and key are

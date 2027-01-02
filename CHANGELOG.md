@@ -26,6 +26,10 @@ and `./install.sh`.
 - A printer reached through Home Assistant no longer looks ready all the
   time: between prints, when Stickerbox isn't connected to it, the status
   says when it was last seen (`parked` in the API's printer details).
+- Fixed: a printer that was off when the printer service started was never
+  found through Home Assistant until a restart (patch 27). It now shows up
+  by itself, and one that is switched off later is shown as off after some
+  minutes instead of staying online.
 - Fixed: a print of several parts could go on printing after "Cancelled" if
   the next part was sent at the moment of the cancel.
 - Fixed: with several printers, one without details of its own could be shown
