@@ -17,6 +17,14 @@ and `./install.sh`.
   the installer makes (`/etc/credstore/supvan-printer-app.config-key`); the
   web app never stores or shows it. The older token setup keeps working,
   with a warning to switch.
+- A printer reached through Home Assistant no longer looks ready all the
+  time: between prints, when Stickerbox isn't connected to it, the status
+  says when it was last seen (`parked` in the API's printer details).
+- Fixed: a print of several parts could go on printing after "Cancelled" if
+  the next part was sent at the moment of the cancel.
+- Fixed: with several printers, one without details of its own could be shown
+  with another's roll and labels left.
+- Fixed: changing the label sizes wasn't noted in the log.
 
 ## 1.2.0 (2027-01-01)
 

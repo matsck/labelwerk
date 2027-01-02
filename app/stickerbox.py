@@ -652,7 +652,7 @@ def fetch_printer_details(printer_name: str | None, count: int = 1) -> dict | No
     if not isinstance(printers, dict) or not printers:
         return None
     entry = printers.get(printer_name) if printer_name else None
-    if entry is None and len(printers) == 1:
+    if entry is None and count == 1 and len(printers) == 1:
         entry = next(iter(printers.values()))
     if not isinstance(entry, dict):
         return None
@@ -663,6 +663,9 @@ def fetch_printer_details(printer_name: str | None, count: int = 1) -> dict | No
     uuid = _hex(roll.get("uuid")) or ""
     out = {
         "online": _bool(entry.get("online")),
+        # Reached through Home Assistant and not linked right now: the rest is
+        # as last seen ("updated"), and whether it's still on isn't known.
+        "parked": _bool(entry.get("parked")),
         "updated": _small_int(entry.get("updated"), 2**40),
         "remaining": remaining,
         "roll": {"width_mm": _small_int(roll.get("width_mm"), 255),
@@ -1252,6 +1255,7 @@ def api_put_settings():
     body = json_body()
     with _lock:
         s = load_settings()
+        before = json.loads(json.dumps(s))
         if "sizes" in body:
             sizes = []
             for key in guard.items(body["sizes"], "Label sizes", MAX_SIZES):
@@ -1261,7 +1265,6 @@ def api_put_settings():
             if not sizes:
                 raise UserError("Keep at least one label size.")
             s["sizes"] = sizes
-        before = json.loads(json.dumps(s))
         if "darkness" in body:
             level = body["darkness"]
             if level in (None, "", 0, "default"):

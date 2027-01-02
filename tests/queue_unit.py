@@ -118,6 +118,42 @@ check("... then its labels are left out of the run that has them",
       q.view(b)["state"] == "canceled" and f.skips == [(1, 1, 1)], f"{q.view(b)['state']} skips={f.skips}")
 check("... and the other print stays in the run", q.view(a)["state"] == "printing")
 
+# --- a part ends, and the next is due, just as the print is cancelled --------
+f = Fake(); q = make(f)
+m = q.add("M", "40x30", [doc(1, b"m"), doc(1, b"n")], "design")["id"]
+n = add(q, "N")
+q._step()                                   # part 1 of M is printing
+real_cancel = ipp.cancel_job
+
+
+def worker_meanwhile(uri, job, timeout=5):
+    f.jobs[1] = "completed"                 # part 1 ends, the worker looks for more
+    q._step()
+    return real_cancel(uri, job, timeout)
+
+
+ipp.cancel_job = worker_meanwhile
+r = q.cancel(m)
+check("cancel as the next part is due: that part isn't sent any more",
+      r["state"] == "canceled" and [x[:5] for x in f.sent_docs] == [b"RaS2m", b"RaS2N"],
+      f"{r['state']} sent={[x[:5] for x in f.sent_docs]}")
+check("... and the next print goes on", q.view(n)["state"] == "printing")
+
+# --- a refused cancel leaves the print going ---------------------------------
+f = Fake(); q = make(f)
+m = q.add("M", "40x30", [doc(1, b"m"), doc(1, b"n")], "design")["id"]
+q._step()
+f.unreachable = True
+try:
+    q.cancel(m)
+    refused = False
+except printqueue.QueueError:
+    refused = True
+f.unreachable = False
+f.jobs[1] = "completed"; q._step()
+check("a refused cancel: the print's next part is sent as usual", refused and len(f.sent_docs) == 2,
+      f"refused={refused} sent={len(f.sent_docs)}")
+
 # --- a cancel that arrives as the run ends -----------------------------------
 f = Fake(); q = make(f)
 a, b, c = add(q, "A"), add(q, "B"), add(q, "C")
